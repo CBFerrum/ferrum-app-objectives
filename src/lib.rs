@@ -36,7 +36,8 @@ pub fn register(hooks: &mut HookRegistry) {
         .register("Objective", Arc::new(okr::ObjectiveHook))
         .register("KeyResult", Arc::new(okr::KeyResultHook))
         .register("CheckIn", Arc::new(okr::CheckInHook))
-        .register("OkrCycle", Arc::new(okr::CycleHook));
+        .register("OkrCycle", Arc::new(okr::CycleHook))
+        .register("ObjectiveTemplate", Arc::new(okr::TemplateHook));
 }
 
 /// The connector with Metrics' package.
