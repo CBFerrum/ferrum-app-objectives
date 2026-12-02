@@ -924,69 +924,6 @@ impl DocHook for CheckInHook {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{graded, measure_of, progress, weighted};
-    use rust_decimal::Decimal;
-    use serde_json::json;
-
-    #[test]
-    fn a_measure_is_one_measure_ungrouped() {
-        let doc = |v: serde_json::Value| v.as_object().cloned().unwrap();
-        assert!(measure_of(&doc(json!({}))).unwrap().is_none());
-        assert!(measure_of(&doc(json!({"measure": null}))).unwrap().is_none());
-        assert!(measure_of(&doc(json!({"measure": " "}))).unwrap().is_none());
-        let won = measure_of(&doc(json!({"measure": {"entity": "Opportunity", "filters": {"status": "Won"}, "measures": [{"fn": "count"}]}}))).unwrap();
-        assert_eq!(won.unwrap().entity, "Opportunity");
-        let typed = measure_of(&doc(json!({"measure": r#"{"entity": "Project", "measures": [{"fn": "count"}]}"#}))).unwrap();
-        assert_eq!(typed.unwrap().entity, "Project", "as the form sends it, as text");
-        assert!(measure_of(&doc(json!({"measure": "not a query"}))).is_err());
-        assert!(measure_of(&doc(json!({"measure": {"entity": "Project", "measures": [{"fn": "count"}, {"fn": "count"}]}}))).is_err());
-        assert!(measure_of(&doc(json!({"measure": {"entity": "Project", "measures": []}}))).is_err());
-        assert!(measure_of(&doc(json!({"measure": {"entity": "Project", "group_by": [{"field": "status"}], "measures": [{"fn": "count"}]}}))).is_err());
-    }
-
-    #[test]
-    fn how_far_a_key_result_has_come() {
-        let v = |s: &str| s.parse::<Decimal>().unwrap();
-        assert_eq!(progress("Increase", v("100"), v("200"), v("150")), v("50.0"));
-        assert_eq!(progress("Increase", v("100"), v("200"), v("250")), v("100.0"), "past the target is done");
-        assert_eq!(progress("Increase", v("100"), v("200"), v("90")), v("0.0"), "below the start is nothing");
-        assert_eq!(progress("Decrease", v("30"), v("10"), v("25")), v("25.0"));
-        assert_eq!((progress("Milestone", v("0"), v("1"), v("0")), progress("Milestone", v("0"), v("1"), v("1"))), (v("0.0"), v("100.0")));
-    }
-
-    #[test]
-    fn a_level_held_is_all_or_nothing() {
-        let v = |s: &str| s.parse::<Decimal>().unwrap();
-        let (hold, lost) = (v("100.0"), v("0.0"));
-        assert_eq!([("99.95", hold), ("99.8", lost), ("99.9", hold)].map(|(c, _)| progress("Keep Above", v("0"), v("99.9"), v(c))), [hold, lost, hold]);
-        assert_eq!([progress("Keep Below", v("0"), v("5"), v("5")), progress("Keep Below", v("0"), v("5"), v("6"))], [hold, lost]);
-        let within = |c: &str| progress("Stay Within", v("20"), v("25"), v(c));
-        assert_eq!([within("20"), within("22.5"), within("25"), within("19.99"), within("25.01")], [hold, hold, hold, lost, lost]);
-    }
-
-    #[test]
-    fn weights_and_grades() {
-        let v = |s: &str| s.parse::<rust_decimal::Decimal>().unwrap();
-        assert_eq!(weighted(&[(v("100"), v("1")), (v("0"), v("1"))]), v("50.0"), "equal weights are the plain average");
-        assert_eq!(weighted(&[(v("100"), v("3")), (v("0"), v("1"))]), v("75.0"));
-        assert_eq!(weighted(&[(v("100"), v("0")), (v("20"), v("1"))]), v("20.0"), "a weight of 0 counts for nothing");
-        assert_eq!(weighted(&[(v("80"), v("0"))]), v("0"), "nothing weighs");
-        assert_eq!(weighted(&[]), v("0"));
-        assert_eq!(graded(v("72.5"), "0 to 100", v("40"), v("70")), ("72.5 of 100".to_string(), "Achieved"));
-        assert_eq!(graded(v("65"), "0.0 to 1.0", v("40"), v("70")), ("0.65 of 1.0".to_string(), "Progress Made"));
-        assert_eq!(graded(v("30"), "0.0 to 1.0", v("40"), v("70")), ("0.3 of 1.0".to_string(), "Missed"));
-        assert_eq!(graded(v("100"), "0.0 to 1.0", v("40"), v("70")).0, "1 of 1.0");
-        // 1 to 5, evenly; letters by tens from 60.
-        assert_eq!(graded(v("0"), "1 to 5", v("40"), v("70")), ("1 of 5".to_string(), "Missed"));
-        assert_eq!(graded(v("72.5"), "1 to 5", v("40"), v("70")), ("3.9 of 5".to_string(), "Achieved"));
-        assert_eq!(graded(v("100"), "1 to 5", v("40"), v("70")).0, "5 of 5");
-        let letters: Vec<String> = ["95", "80", "79.9", "65", "59"].iter().map(|s| graded(v(s), "Letters", v("40"), v("70")).0).collect();
-        assert_eq!(letters, ["A", "B", "C", "D", "F"]);
-    }
-}
-
 /// A closed cycle's objectives that were not achieved, each continued once in the cycle `into` as a Draft: its owner,
 /// people, alignment (to the continuation of what it was aligned to, or to what is still open and holds the new dates)
 /// and its unfinished key results, each starting where it stood. Made as the system, on the runner's behalf: who may read
@@ -1216,5 +1153,68 @@ impl DocHook for TemplateHook {
             n += 1;
         }
         Ok(Some(json!({"objective": made.to_string(), "key_results": n})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{graded, measure_of, progress, weighted};
+    use rust_decimal::Decimal;
+    use serde_json::json;
+
+    #[test]
+    fn a_measure_is_one_measure_ungrouped() {
+        let doc = |v: serde_json::Value| v.as_object().cloned().unwrap();
+        assert!(measure_of(&doc(json!({}))).unwrap().is_none());
+        assert!(measure_of(&doc(json!({"measure": null}))).unwrap().is_none());
+        assert!(measure_of(&doc(json!({"measure": " "}))).unwrap().is_none());
+        let won = measure_of(&doc(json!({"measure": {"entity": "Opportunity", "filters": {"status": "Won"}, "measures": [{"fn": "count"}]}}))).unwrap();
+        assert_eq!(won.unwrap().entity, "Opportunity");
+        let typed = measure_of(&doc(json!({"measure": r#"{"entity": "Project", "measures": [{"fn": "count"}]}"#}))).unwrap();
+        assert_eq!(typed.unwrap().entity, "Project", "as the form sends it, as text");
+        assert!(measure_of(&doc(json!({"measure": "not a query"}))).is_err());
+        assert!(measure_of(&doc(json!({"measure": {"entity": "Project", "measures": [{"fn": "count"}, {"fn": "count"}]}}))).is_err());
+        assert!(measure_of(&doc(json!({"measure": {"entity": "Project", "measures": []}}))).is_err());
+        assert!(measure_of(&doc(json!({"measure": {"entity": "Project", "group_by": [{"field": "status"}], "measures": [{"fn": "count"}]}}))).is_err());
+    }
+
+    #[test]
+    fn how_far_a_key_result_has_come() {
+        let v = |s: &str| s.parse::<Decimal>().unwrap();
+        assert_eq!(progress("Increase", v("100"), v("200"), v("150")), v("50.0"));
+        assert_eq!(progress("Increase", v("100"), v("200"), v("250")), v("100.0"), "past the target is done");
+        assert_eq!(progress("Increase", v("100"), v("200"), v("90")), v("0.0"), "below the start is nothing");
+        assert_eq!(progress("Decrease", v("30"), v("10"), v("25")), v("25.0"));
+        assert_eq!((progress("Milestone", v("0"), v("1"), v("0")), progress("Milestone", v("0"), v("1"), v("1"))), (v("0.0"), v("100.0")));
+    }
+
+    #[test]
+    fn a_level_held_is_all_or_nothing() {
+        let v = |s: &str| s.parse::<Decimal>().unwrap();
+        let (hold, lost) = (v("100.0"), v("0.0"));
+        assert_eq!([("99.95", hold), ("99.8", lost), ("99.9", hold)].map(|(c, _)| progress("Keep Above", v("0"), v("99.9"), v(c))), [hold, lost, hold]);
+        assert_eq!([progress("Keep Below", v("0"), v("5"), v("5")), progress("Keep Below", v("0"), v("5"), v("6"))], [hold, lost]);
+        let within = |c: &str| progress("Stay Within", v("20"), v("25"), v(c));
+        assert_eq!([within("20"), within("22.5"), within("25"), within("19.99"), within("25.01")], [hold, hold, hold, lost, lost]);
+    }
+
+    #[test]
+    fn weights_and_grades() {
+        let v = |s: &str| s.parse::<rust_decimal::Decimal>().unwrap();
+        assert_eq!(weighted(&[(v("100"), v("1")), (v("0"), v("1"))]), v("50.0"), "equal weights are the plain average");
+        assert_eq!(weighted(&[(v("100"), v("3")), (v("0"), v("1"))]), v("75.0"));
+        assert_eq!(weighted(&[(v("100"), v("0")), (v("20"), v("1"))]), v("20.0"), "a weight of 0 counts for nothing");
+        assert_eq!(weighted(&[(v("80"), v("0"))]), v("0"), "nothing weighs");
+        assert_eq!(weighted(&[]), v("0"));
+        assert_eq!(graded(v("72.5"), "0 to 100", v("40"), v("70")), ("72.5 of 100".to_string(), "Achieved"));
+        assert_eq!(graded(v("65"), "0.0 to 1.0", v("40"), v("70")), ("0.65 of 1.0".to_string(), "Progress Made"));
+        assert_eq!(graded(v("30"), "0.0 to 1.0", v("40"), v("70")), ("0.3 of 1.0".to_string(), "Missed"));
+        assert_eq!(graded(v("100"), "0.0 to 1.0", v("40"), v("70")).0, "1 of 1.0");
+        // 1 to 5, evenly; letters by tens from 60.
+        assert_eq!(graded(v("0"), "1 to 5", v("40"), v("70")), ("1 of 5".to_string(), "Missed"));
+        assert_eq!(graded(v("72.5"), "1 to 5", v("40"), v("70")), ("3.9 of 5".to_string(), "Achieved"));
+        assert_eq!(graded(v("100"), "1 to 5", v("40"), v("70")).0, "5 of 5");
+        let letters: Vec<String> = ["95", "80", "79.9", "65", "59"].iter().map(|s| graded(v(s), "Letters", v("40"), v("70")).0).collect();
+        assert_eq!(letters, ["A", "B", "C", "D", "F"]);
     }
 }

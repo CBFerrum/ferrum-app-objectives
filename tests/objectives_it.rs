@@ -662,11 +662,12 @@ async fn scenario() {
         })
         .await["id"]);
     let before = t.k.list(&t.admin, "Objective", &ListQuery { limit: Some(500), ..Default::default() }).await.unwrap().rows.len();
+    let team_template = uid(&templates.iter().find(|r| r["template_name"] == "Ship what was promised").expect("seeded")["id"]);
     let unfit =
         t.k.run_action(
             &owner,
             "ObjectiveTemplate",
-            happy,
+            team_template,
             "use_template",
             json!({"starts_on": q_start.to_string(), "ends_on": q_end.to_string(), "parent": short_parent.to_string()}),
         )
