@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.0
+
+Package `objectives` 0.3.3 (new entities and fields only; existing records are untouched). `ui/dist` rebuilt.
+
+- **An objective can support several others** (`Also Supports`, each with a weight). Progress rolls up the whole graph once per change, nearest first;
+  a loop through `parent` and supports together is refused, and saves that change alignment wait for each other (a workspace lock).
+- **Carry Unfinished Forward** on a closed cycle: each objective that was not Achieved continues once, as a Draft, in the cycle named, with its owner,
+  people, alignment and unfinished key results, each starting where it stood. The closed cycle is never written.
+- **A library of eight objective templates** and Use It: a Draft of your own, with the template's key results, made by your own rights.
+- **A key result measured by its projects**: the average completion of the projects it lists, read with its owner's rights.
+- **Check In** as an action on a key result (for chat and agents), by the caller's own rights.
+- Home: a link to the library, and the portfolio behind each objective.
+
 ## 0.11.0
 
 Package `objectives` 0.3.1 (options and descriptions only; no migration). `ui/dist` rebuilt.
