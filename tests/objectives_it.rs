@@ -567,7 +567,7 @@ async fn scenario() {
     let row = |o: Uuid| json!({"objective": o.to_string()});
     refused(t.k.update(&owner, "Objective", team2, supports(json!([row(person)])), None).await, "invalid", "higher level");
     refused(t.k.update(&owner, "Objective", team2, supports(json!([row(short)])), None).await, "invalid", "falls within");
-    refused(t.k.update(&owner, "Objective", team2, supports(json!([row(team2)])), None).await, "invalid", "not this objective");
+    refused(t.k.update(&owner, "Objective", team2, supports(json!([row(team2)])), None).await, "invalid", "another objective");
     refused(t.k.update(&owner, "Objective", team2, supports(json!([row(comp_a)])), None).await, "invalid", "aligned to");
     refused(t.k.update(&owner, "Objective", team2, supports(json!([row(comp_b), row(comp_b)])), None).await, "invalid", "listed twice");
     refused(t.k.update(&owner, "Objective", team2, supports(json!([row(cfo_private)])), None).await, "invalid", "does not exist");

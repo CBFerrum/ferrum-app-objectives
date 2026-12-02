@@ -999,6 +999,15 @@ async fn carry_forward(hc: &mut HookCtx<'_>, cycle: Uuid, params: &Value) -> Res
     if into == cycle {
         return Err(Error::field("into", "is another cycle than the one carried from"));
     }
+    let from_status: Option<String> = sqlx::query_scalar("select status from e_okr_cycle where tenant_id = $1 and id = $2 for update")
+        .bind(tenant)
+        .bind(cycle)
+        .fetch_optional(&mut **hc.tx)
+        .await?
+        .flatten();
+    if from_status.as_deref() != Some("Closed") {
+        return Err(Error::invalid("only a closed cycle is carried forward: close it first"));
+    }
     let target: (String, Option<String>, Option<NaiveDate>, Option<NaiveDate>) =
         sqlx::query_as("select cycle_name, status, starts_on, ends_on from e_okr_cycle where tenant_id = $1 and id = $2 for update")
             .bind(tenant)
