@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.1
+
+The app now says what an agent's calls are (AG-4). Closing a cycle or an objective, and changing an owner, an objective's privacy or a key result's owner, stay a person's decision; nothing leaves, moves money or is destroyed. Package `objectives` 0.3.2. No code or database change.
+
 ## 0.11.0
 
 Package `objectives` 0.3.1 (options and descriptions only; no migration). `ui/dist` rebuilt.
