@@ -429,6 +429,15 @@ async fn scenario() {
     assert_eq!(t.progress("Objective", rolled).await, 75.0, "opened, it counts: (100 + 50) / 2");
     t.k.update(&owner, "Objective", hidden, obj(json!({"private": true})), None).await.expect("private again");
     assert_eq!(t.progress("Objective", rolled).await, 100.0, "private again, it leaves the figure");
+    // Who may close and grade: those who may write the objective. A viewer, one who is on it as a person only, and an
+    // owner with no place on it cannot; nobody sets a grade or a score by hand.
+    for (who, name) in [(&viewer, "a viewer"), (&insider, "a person on it who only reads"), (&other_owner, "an owner with no place on it")] {
+        let closed = t.k.run_action(who, "Objective", hidden, "close_objective", Value::Null).await;
+        assert!(closed.is_err(), "{name} cannot close a private objective: {closed:?}");
+    }
+    let by_hand = t.k.update(&owner, "Objective", hidden, obj(json!({"grade": "Achieved", "score": "100"})), None).await;
+    let still = t.get("Objective", hidden).await;
+    assert!(still["grade"].is_null() && still["status"] == "Active", "a grade is given by closing, not typed: {by_hand:?} {still:?}");
     // Key results that hold a level: all or nothing by the latest check-in.
     let level = uid(&t.insert(&owner, "Objective", objective("Stay up", None, q_start, q_end)).await["id"]);
     let uptime = uid(&t
@@ -582,6 +591,7 @@ async fn scenario() {
     t.k.get(&viewer, "Objective", comp_b, false).await.expect("the supported objective is open");
     refused(t.k.get(&viewer, "Objective", shy, false).await, "not found", "");
     // Closing the cycle closes and scores what is in it, and nothing in it changes after.
+    assert!(t.k.run_action(&viewer, "OkrCycle", q, "close_cycle", Value::Null).await.is_err(), "a viewer cannot close a cycle");
     let out = t.k.run_action(&owner, "OkrCycle", q, "close_cycle", Value::Null).await.expect("closed");
     assert_eq!(out["objectives_closed"], json!(4), "{out}");
     let scored = t.get("Objective", draft).await;
