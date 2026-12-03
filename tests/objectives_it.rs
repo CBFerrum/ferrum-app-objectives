@@ -109,13 +109,21 @@ async fn scenario() {
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
     packages.extend(ferrum_app_projects::packages().expect("Projects' packages"));
     // Objectives alone: its connector with Metrics needs Metrics' packages (tests/metrics_it.rs).
-    packages.extend(ferrum_app_objectives::packages().expect("app packages").into_iter().filter(|p| p.name() != ferrum_app_objectives::CONNECTOR_PACKAGE));
+    packages.extend(
+        ferrum_app_objectives::packages()
+            .expect("app packages")
+            .into_iter()
+            .filter(|p| ![ferrum_app_objectives::CONNECTOR_PACKAGE, ferrum_app_objectives::HR_CONNECTOR_PACKAGE].contains(&p.name())),
+    );
     let catalog = Catalog::from_packages(packages).expect("catalog");
     let mut hooks = HookRegistry::default();
     ferrum_domain::register(&mut hooks);
     hooks.app("erp", &[], ferrum_app_erp::register);
     ferrum_app_projects::register(&mut hooks);
-    ferrum_app_objectives::register(&mut hooks);
+    let own: Vec<String> =
+        ferrum_app_objectives::packages().expect("app packages").iter().map(|p| p.name().to_string()).filter(|p| p == "objectives").collect();
+    hooks.app("objectives", &[], ferrum_app_objectives::register);
+    hooks.own("objectives", &own);
     let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), None).await.expect("boot");
     ferrum_domain::maintenance(&k).await.expect("partitions");
     let tenant = k

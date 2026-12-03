@@ -12,6 +12,7 @@
 //! so a workspace without the `objectives` package never runs them.
 
 mod okr;
+mod review;
 
 use ferrum_domain::reports::ReportSource;
 use ferrum_kernel::{Doc, HookRegistry, Kernel, Result};
@@ -31,14 +32,28 @@ pub fn packages() -> std::result::Result<Vec<ferrum_meta::Package>, ferrum_meta:
 }
 
 /// Registers this app's document hooks.
+/// Call it inside the platform's registration of the app, `hooks.app("objectives", …)`: it takes its own vault handle there,
+/// which its connector with HR calls HR's operation with.
 pub fn register(hooks: &mut HookRegistry) {
+    let handle = hooks.vault();
     hooks
         .register("Objective", Arc::new(okr::ObjectiveHook))
         .register("KeyResult", Arc::new(okr::KeyResultHook))
         .register("CheckIn", Arc::new(okr::CheckInHook))
         .register("OkrCycle", Arc::new(okr::CycleHook))
         .register("ObjectiveTemplate", Arc::new(okr::TemplateHook));
+    // The connector with HR: only where Objectives and Reviews is installed.
+    hooks.scoped(&[HR_CONNECTOR_PACKAGE.to_string()], |h| {
+        h.register("Objective", Arc::new(review::ReviewHook { handle }));
+    });
 }
+
+/// The connector with HR.
+pub const HR_CONNECTOR_PACKAGE: &str = "objectives_hr";
+
+/// The manifest of the connector app with HR (`connectors/hr/app.yaml`): its package is `objectives_hr`, its code this
+/// crate's. It ships with Objectives.
+pub const HR_CONNECTOR_MANIFEST: &str = include_str!("../connectors/hr/app.yaml");
 
 /// The connector with Metrics' package.
 pub const CONNECTOR_PACKAGE: &str = "objectives_metrics";
@@ -76,5 +91,7 @@ mod tests {
         assert!(UI.iter().any(|(p, _)| *p == "index.html") && !UI.iter().any(|(p, _)| p.starts_with('.')), "{}", ui.digest);
         let connector = ferrum_apps::AppManifest::parse(CONNECTOR_MANIFEST).expect("connectors/metrics/app.yaml");
         assert_eq!(connector.packages, vec![CONNECTOR_PACKAGE.to_string()]);
+        let hr = ferrum_apps::AppManifest::parse(HR_CONNECTOR_MANIFEST).expect("connectors/hr/app.yaml");
+        assert_eq!(hr.packages, vec![HR_CONNECTOR_PACKAGE.to_string()]);
     }
 }
