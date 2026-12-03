@@ -6,7 +6,7 @@ depends: [objectives, hr]
 field_prefix: okh_
 # HR's operation it calls through the platform's gate (src/review.rs), at the version it was built for.
 uses:
-  - {capability: hr.appraisal.set_goal, version: "^0.13"}
+  - {capability: hr.appraisal.set_goal, version: "^0.14"}
 
 overlays:
   - entity: Objective
