@@ -1,0 +1,26 @@
+package: objectives_hr
+version: 0.1.0
+label: Objectives and Reviews
+description: An objective is put into its owner's appraisal as a goal, through HR's own operation.
+depends: [objectives, hr]
+field_prefix: okh_
+# HR's operation it calls through the platform's gate (src/review.rs), at the version it was built for.
+uses:
+  - {capability: hr.appraisal.set_goal, version: "^0.14"}
+
+overlays:
+  - entity: Objective
+    ops:
+      - op: add_action
+        action:
+          name: add_to_review
+          label: Add to a Review
+          permission: read
+          condition: "doc.status != 'Draft'"
+          params:
+            - {name: appraisal, label: Appraisal, type: link, to: Appraisal, required: true}
+          contract:
+            effect: transactional_action
+            agent: {money: false, destructive: false, decides: false}
+            returns: {type: object, properties: {goal: {type: string}}}
+            completion: "The appraisal named has exactly one goal for this objective, with its title and where it stands now"

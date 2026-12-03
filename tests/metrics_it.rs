@@ -88,7 +88,10 @@ async fn scenario() {
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
     packages.extend(ferrum_app_projects::packages().expect("Projects' packages"));
     packages.extend(ferrum_app_metrics::packages().expect("Metrics' packages"));
-    packages.extend(ferrum_app_objectives::packages().expect("app packages"));
+    // Metrics' own records run on Studio.
+    packages.extend(ferrum_studio::packages().expect("studio's packages"));
+    // Without its connector with HR, which tests/hr_it.rs has.
+    packages.extend(ferrum_app_objectives::packages().expect("app packages").into_iter().filter(|p| p.name() != ferrum_app_objectives::HR_CONNECTOR_PACKAGE));
     let catalog = Catalog::from_packages(packages).expect("catalog");
     assert_eq!(catalog.links_out_of_reach(ferrum_app_objectives::CONNECTOR_PACKAGE), Vec::<String>::new(), "whoever names a metric can look it up");
     let mut hooks = HookRegistry::default();
@@ -96,7 +99,14 @@ async fn scenario() {
     hooks.app("erp", &[], ferrum_app_erp::register);
     ferrum_app_projects::register(&mut hooks);
     hooks.app("metrics", &[], ferrum_app_metrics::register);
-    ferrum_app_objectives::register(&mut hooks);
+    let own: Vec<String> = ferrum_app_objectives::packages()
+        .expect("app packages")
+        .iter()
+        .map(|p| p.name().to_string())
+        .filter(|p| p != ferrum_app_objectives::HR_CONNECTOR_PACKAGE)
+        .collect();
+    hooks.app("objectives", &[], ferrum_app_objectives::register);
+    hooks.own("objectives", &own);
     let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), None).await.expect("boot");
     ferrum_domain::maintenance(&k).await.expect("partitions");
     let tenant = k

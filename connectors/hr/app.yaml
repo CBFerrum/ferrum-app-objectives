@@ -1,0 +1,17 @@
+# Objectives' connector with HR: what needs both apps' records. A person puts one of their objectives into their own
+# performance review as a goal, through HR's own operation (nothing of HR's is written from here). Offered where both
+# apps are installed; ships with Objectives.
+id: objectives-hr
+name: Objectives and Reviews
+version: 0.1.0
+publisher: cbferrum
+summary: An objective put into its owner's appraisal as a goal, through HR's own operation
+categories: [connector, hr]
+license: AGPL-3.0-only
+homepage: https://github.com/CBFerrum/ferrum-app-objectives
+support: https://github.com/CBFerrum/ferrum-app-objectives/issues
+runtime: native
+platform: ">=0.4.0, <0.5"
+requires: {objectives: ">=0.12", hr: ">=0.25"}
+packages: [objectives_hr]
+uninstall: ask

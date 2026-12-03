@@ -27,8 +27,8 @@ function Started() {
   return null;
 }
 
-/** Objectives' packages, its connector with Metrics' among them: the sidebar shows their modules. */
-setFrameMode("app", ["objectives", "objectives_metrics"]);
+/** Objectives' packages, its connectors with Metrics and HR among them: the sidebar shows their modules. */
+setFrameMode("app", ["objectives", "objectives_metrics", "objectives_hr"]);
 
 mountApp({
   route: "objectives",
