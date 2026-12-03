@@ -33,6 +33,7 @@
   label_plural: Objective Templates
   kind: master
   module: objectives
+  agent: {money: false, decides: false, sends: false}
   title_field: template_name
   description: "An objective with its usual key results, to start from. Use It makes a draft objective of your own."
   fields:
@@ -52,6 +53,7 @@
         - {name: parent, label: Aligned To, type: link, to: Objective}
       contract:
         effect: transactional_action
+        agent: {money: false, destructive: false, decides: false}
         returns: {type: object, properties: {objective: {type: string, format: uuid, "x-ferrum-link": Objective}, key_results: {type: integer}}}
         completion: "A Draft objective owned by the caller exists with the template's key results"
   list: {columns: [template_name, level], sort: template_name asc}
@@ -61,6 +63,7 @@
   label_plural: Cycles
   kind: master
   module: objectives
+  agent: {money: false, decides: false, sends: false}
   title_field: cycle_name
   description: "A period objectives are set for (a quarter, a year): planned, then active, then closed, when every objective in it closes with its score and nothing in it changes again. Objectives that name no cycle fall in the default one."
   fields:
@@ -73,9 +76,9 @@
     - {name: ends_on, check: "doc.ends_on == null || doc.starts_on == null || doc.ends_on >= doc.starts_on", message: "A cycle cannot end before it starts"}
   actions:
     - {name: start_cycle, label: Start It, permission: write, condition: "doc.status == 'Planning'",
-       contract: {effect: transactional_action, completion: "The cycle is Active; asked again on an active cycle it is refused", returns: {type: object, properties: {status: {type: string}, objectives_closed: {type: integer}}}}}
+       contract: {effect: transactional_action, agent: {money: false, destructive: false, decides: false}, completion: "The cycle is Active; asked again on an active cycle it is refused", returns: {type: object, properties: {status: {type: string}, objectives_closed: {type: integer}}}}}
     - {name: close_cycle, label: Close It, permission: write, condition: "doc.status != 'Closed'", confirm: "Close the cycle? Each of its objectives closes with its score, and nothing in it changes after.",
-       contract: {effect: transactional_action, completion: "The cycle is Closed and each objective in it, and each of their key results, is closed with its score and grade; nothing in it changes after", returns: {type: object, properties: {status: {type: string}, objectives_closed: {type: integer}}}}}
+       contract: {effect: transactional_action, agent: {money: false, destructive: false, decides: true}, completion: "The cycle is Closed and each objective in it, and each of their key results, is closed with its score and grade; nothing in it changes after", returns: {type: object, properties: {status: {type: string}, objectives_closed: {type: integer}}}}}
     - name: carry_forward
       label: Carry Unfinished Forward
       permission: write
@@ -85,6 +88,7 @@
         - {name: into, label: Into Cycle, type: link, to: OkrCycle, required: true, description: "A cycle that is not closed and has its dates"}
       contract:
         effect: transactional_action
+        agent: {money: false, destructive: false, decides: false}
         returns: {type: object, properties: {objectives: {type: integer}, key_results: {type: integer}, already_carried: {type: integer}}}
         completion: "Every objective of this cycle that closed without being Achieved has exactly one continuation in the cycle named: a Draft with its owner, people, alignment and unfinished key results, each starting where it stood"
   list: {columns: [cycle_name, starts_on, ends_on, status, is_default], sort: starts_on desc}
@@ -94,6 +98,7 @@
   label_plural: Objectives
   kind: master
   module: objectives
+  agent: {money: false, decides: [owner, private], sends: false}
   title_field: title
   description: What is to be achieved in a period, aligned to an objective above it. Its progress is its key results' and the objectives under it, on average by their weights; closed, its score is graded on the workspace's scale.
   fields:
@@ -119,7 +124,7 @@
     - {name: notes, type: text}
   actions:
     - {name: close_objective, label: Close It, permission: write, condition: "doc.status == 'Active'",
-       contract: {effect: transactional_action, completion: "The objective is Closed with its progress kept as its score, told on the workspace's scale and graded, and each of its key results scored and graded with it", returns: {type: object, properties: {status: {type: string}, score: {type: string}, score_on_scale: {type: string}, grade: {type: string}}}}}
+       contract: {effect: transactional_action, agent: {money: false, destructive: false, decides: true}, completion: "The objective is Closed with its progress kept as its score, told on the workspace's scale and graded, and each of its key results scored and graded with it", returns: {type: object, properties: {status: {type: string}, score: {type: string}, score_on_scale: {type: string}, grade: {type: string}}}}}
   list: {columns: [title, owner, parent, cycle, level, ends_on, progress, status], sort: ends_on asc}
 
 - name: KeyResult
@@ -127,6 +132,7 @@
   label_plural: Key Results
   kind: master
   module: objectives
+  agent: {money: false, decides: [owner], sends: false}
   title_field: title
   description: How an objective is measured, from a start to a target. Check-ins move it, typed by its owner or measured from the records; its progress is how far along that way it is.
   fields:
@@ -165,6 +171,7 @@
         - {name: note, type: text, label: Note}
       contract:
         effect: transactional_action
+        agent: {money: false, destructive: false, decides: false}
         returns: {type: object, properties: {check_in: {type: string, format: uuid, "x-ferrum-link": CheckIn}}}
         completion: "A check-in of today, by the caller, is saved on the key result and its progress follows"
   list: {columns: [objective, title, owner, current_value, target_value, progress, confidence], sort: created_at asc}
@@ -174,6 +181,7 @@
   label_plural: Check-ins
   kind: master
   module: objectives
+  agent: {money: false, decides: false, sends: false}
   title_field: key_result
   description: Where a key result stands on a day, and how confident its owner is; its latest by day is the key result's. A key result measured from the records has its value measured, not typed.
   fields:
@@ -191,6 +199,7 @@
   label: Objectives Settings
   kind: settings
   module: objectives
+  agent: {money: false, decides: true, sends: false}
   description: "How a closed objective's score is told: on which scale, and from what score it has made progress or is achieved."
   fields:
     - {name: scale, type: select, options: ["0 to 100", "0.0 to 1.0", "1 to 5", "Letters"], default: "0 to 100", required: true, description: "0.0 to 1.0 is scoring as many teams grade objectives and key results; 1 to 5 runs evenly from 1 (nothing) to 5 (all); Letters are A from 90, B from 80, C from 70, D from 60, F below"}
