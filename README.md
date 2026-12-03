@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.12.0-15803d?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.14.0-15803d?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
@@ -38,7 +38,7 @@ Objectives is the goals app for Ferrum: an objective tree for a company, its tea
 
 | | |
 |---|---|
-| **Version** | 0.12.0 (package `objectives` 0.3.3; connector `objectives-metrics` 0.1.0) |
+| **Version** | 0.14.0 (package `objectives` 0.3.4; connector `objectives-metrics` 0.1.0) |
 | **Kind** | Its own interface at `/objectives/` (the objective tree and the review page) with Ferrum's records screens for everything else |
 | **What it adds** | 7 entities (Objective, Key Result, Check-in, Cycle, Objectives Settings and two small tables), 2 roles, 1 module, 2 menu pages, 1 notification kind, 1 daily upkeep job; 1 more entity field from the Metrics connector; no reports, no print formats |
 | **Depends on** | Ferrum platform `>=0.4.0, <0.5`; Ferrum Projects `>=0.6` (installing Objectives installs it) |
@@ -147,6 +147,13 @@ Objectives is the goals app for Ferrum: an objective tree for a company, its tea
 - **When it is measured.** When it is saved, by itself once a day (a daily upkeep job), and whenever someone checks in to say how confident they are. Each is a check-in marked as measured.
 - **Failures are kept.** A day it cannot be measured, the reason stays on the key result (`measure_error`) and the others are still measured.
 - **Typed values are refused.** A check-in on such a key result leaves the value empty: it is measured, not typed.
+
+### 💬 Check in from chat (Slack)
+
+- **An administrator** connects Comms' Slack connection (`chat_slack`), then sets **Objectives Settings → Remind in Chat** to Slack.
+- **A person** links their own Slack account once, under their own connections.
+- The day a key result's reminder is due (its owner's, else its objective's), the same reminder goes to that person's own Slack account with three buttons: **On Track**, **At Risk**, **Off Track**. A button runs **Check In** as them, with the confidence they pressed and the number where it stood.
+- A button works once and for seven days; from another account, or after the person lost the right to write the key result, it does nothing. Nothing is sent to someone who has not linked an account. Teams is not supported yet.
 
 ### 🏷️ Measured by a certified metric (with Metrics)
 
@@ -287,7 +294,7 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 | Alignment map or heat map | 🟡⁵ | ✅ | 🟡² | ✅ | 🟡² | 🟡² |
 | Several parents or contributing objectives | ❌ | 🟡² | 🟡² | 🟡² | 🟡² | 🟡² |
 | Objective templates and an OKR library | ❌ | ✅ | ✅ | ✅ | ✅ | 🟡² |
-| Check in from Slack or Teams | ❌ | ✅ | ✅ | ✅ | ✅ | 🟡² |
+| Check in from Slack or Teams | 🟡⁸ | ✅ | ✅ | ✅ | ✅ | 🟡² |
 | Check in by email | ❌ | 🟡² | 🟡² | 🟡² | ✅ | 🟡² |
 | Native mobile apps | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | AI help writing goals | ❌ | ✅ | 🟡² | 🟡² | 🟡² | 🟡² |
@@ -299,7 +306,7 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 | No per-seat price | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | One data set with projects, finance and HR | ✅⁶ | ➖ | ➖ | ➖ | ➖ | 🟡⁷ |
 
-<sub>¹ Workday's goals sit inside its performance and talent suite and are not organised as OKRs by default. ² Present in some form, or not confirmed; check the product. ³ Through integrations and connectors, not from the company's own records. ⁴ Key results list their projects and objectives their portfolio, as links; progress is not drawn from project progress unless a key result's query measures it. ⁵ A tree of active objectives with progress, and a review page ordered by risk; no map. ⁶ With the Ferrum apps installed. ⁷ Within Workday's own suite.</sub>
+<sub>¹ Workday's goals sit inside its performance and talent suite and are not organised as OKRs by default. ² Present in some form, or not confirmed; check the product. ³ Through integrations and connectors, not from the company's own records. ⁴ Key results list their projects and objectives their portfolio, as links; progress is not drawn from project progress unless a key result's query measures it. ⁵ A tree of active objectives with progress, and a review page ordered by risk; no map. ⁶ With the Ferrum apps installed. ⁷ Within Workday's own suite. ⁸ Slack only, with Comms' Slack connection; Teams not yet.</sub>
 
 ### 🏆 Where Objectives stands out
 
@@ -312,7 +319,7 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 
 ### 🚧 Where the leaders are still ahead
 
-- Chat check-ins (Slack, Teams), email check-ins and native mobile apps.
+- Chat check-ins from Teams, email check-ins and native mobile apps.
 - Links to performance reviews and one-to-ones.
 - Alignment maps, heat maps by team and cycle, and company dashboards.
 - Templates and an OKR library; AI help for writing objectives.
@@ -325,6 +332,7 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 
 ### ✅ Recently shipped
 
+- [x] **0.14.0** Check in from Slack: the reminder carries On Track, At Risk and Off Track buttons.
 - [x] **0.12.0** Several parents (an objective supports others), carry forward, a library of templates, key results measured by projects, Check In as an action.
 - [x] **0.11.0** Key results that hold a level (Keep Above, Keep Below, Stay Within); a private objective stays out of its parent's progress; contracts on every action.
 - [x] **0.10.0** Upkeep is one workspace's: needs Ferrum 0.4.0.
@@ -339,7 +347,8 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 ### 🔜 Next up
 
 **Reaching people where they are**
-- [ ] **Check in from chat and email.** A reminder that can be answered in Slack, Teams or by reply, so the number gets in.
+- [x] **Check in from Slack** (0.14.0). The reminder carries three buttons that check in for the person.
+- [ ] **Check in from Teams and email.** A reminder that can be answered in Teams or by reply, so the number gets in.
 - [ ] **A native or installable mobile app** for check-ins and approvals.
 
 **Seeing the whole**

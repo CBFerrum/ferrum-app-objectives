@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.0
+
+Package `objectives` 0.3.4 (new fields and an automation only; existing records are untouched). Needs the platform's answers from chat and Comms' Slack connection.
+
+- **Check in from chat.** With Objectives Settings → Remind in Chat set to Slack, the reminder to check in also goes to the owner's own Slack account with three buttons: On Track, At Risk, Off Track. A button runs Check In as them, once, within seven days, and only while they may still write the key result; the number stays where it stood. Nothing is sent to someone who has not linked their Slack account.
+
 ## 0.12.0
 
 Package `objectives` 0.3.3 (new entities and fields only; existing records are untouched). `ui/dist` rebuilt.

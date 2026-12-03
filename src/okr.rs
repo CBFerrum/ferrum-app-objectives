@@ -307,10 +307,16 @@ pub(crate) async fn upkeep(k: &Kernel, tenant: Uuid) -> Result<()> {
     .bind(&zone)
     .fetch_all(&mut *tx)
     .await?;
+    // Reminded in chat too, when the workspace says so: the key result's owner (else its objective's) is given the day
+    // through the kernel, so the package's automation hears it and sends the three choices to their own chat account.
+    let chat: Option<String> =
+        sqlx::query_scalar("select chat from e_objectives_settings where tenant_id = $1 limit 1").bind(tenant).fetch_optional(&mut *tx).await?.flatten();
+    let chat = chat.as_deref() == Some("Slack");
     for (kr, title, owner) in late {
+        let owner = owner.unwrap_or_default();
         let user: Option<Uuid> = sqlx::query_scalar("select id from app_user where tenant_id = $1 and is_active and lower(email::text) = lower($2)")
             .bind(tenant)
-            .bind(owner.unwrap_or_default())
+            .bind(&owner)
             .fetch_optional(&mut *tx)
             .await?;
         if let Some(user) = user {
@@ -327,7 +333,12 @@ pub(crate) async fn upkeep(k: &Kernel, tenant: Uuid) -> Result<()> {
             )
             .await?;
         }
-        k.set_values_tx(&ctx, &mut tx, "KeyResult", kr, obj(json!({"reminded_on": today.to_string()}))).await?;
+        if chat && user.is_some() {
+            let reminded = json!({"reminded_on": today.to_string(), "chat_reminded_on": today.to_string(), "chat_remind_to": owner});
+            k.update_tx(&ctx, &mut tx, "KeyResult", kr, obj(reminded), None).await?;
+        } else {
+            k.set_values_tx(&ctx, &mut tx, "KeyResult", kr, obj(json!({"reminded_on": today.to_string()}))).await?;
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -756,6 +767,12 @@ impl DocHook for KeyResultHook {
             if let Some(v) = params.get(k).filter(|v| !v.is_null() && v.as_str() != Some("")) {
                 check.insert(k.into(), v.clone());
             }
+        }
+        // From chat, where only the confidence is chosen: the number stays where it stood (a check-in of a key result
+        // measured from the records has its value measured, so none is given).
+        if check.get("value").is_none() && source_of(hc.tx, hc.ctx.tenant, doc).await?.is_none() {
+            let stands = doc.get("current_value").filter(|v| !v.is_null()).or_else(|| doc.get("start_value")).cloned().unwrap_or_else(|| json!("0"));
+            check.insert("value".into(), stands);
         }
         // As the caller: the check-in's own rules (who may add one, the period, a closed objective) are theirs.
         let made = hc.kernel.insert_tx(hc.ctx, hc.tx, "CheckIn", check).await?;

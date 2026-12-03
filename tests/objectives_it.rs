@@ -11,11 +11,14 @@
 //! owner's rights, each day and at each check-in; reminders to check in; and who may do what.
 
 use chrono::{Duration, NaiveDate, Timelike, Utc};
+use ferrum_kernel::connections::ConnectionInput;
 use ferrum_kernel::tenant::NewTenant;
 use ferrum_kernel::{Ctx, Db, DbConfig, Doc, Error, HookRegistry, Kernel, KernelSettings, ListQuery};
 use ferrum_meta::Catalog;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 fn obj(v: Value) -> Doc {
@@ -89,8 +92,12 @@ fn refused<V: std::fmt::Debug>(r: Result<V, Error>, kind: &str, says: &str) {
     assert!(ok && msg.contains(says), "expected {kind} saying {says:?}, got {msg}");
 }
 
+/// The suite's database is reset by each scenario: they take turns.
+static DB: Mutex<()> = Mutex::new(());
+
 #[test]
 fn a_quarter_of_objectives() {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
     rt.block_on(async { tokio::spawn(scenario()).await.unwrap() });
 }
@@ -838,4 +845,410 @@ async fn scenario() {
         t.k.run_action(&other_owner, "KeyResult", hidden_kr, "check_in", json!({"value": "9", "confidence": "On Track"})).await.is_err(),
         "nor can one with no place on a private objective"
     );
+}
+
+// ───────────── S14-7-chat: a reminder in chat, answered with a button ─────────────
+
+const SIGNING: &str = "slack-signing-secret";
+const PASSWORD: &str = "Correct-Horse-9";
+
+/// What the stand-in chat service was sent: each message's JSON body.
+type Sent = Arc<Mutex<Vec<Value>>>;
+
+/// A stand-in chat service on 127.0.0.1 (the platform's `chat_act_it.rs` has the same): a sign-in's code names who it is
+/// (`ana`: the workspace's own `W_ANA`, a person's identity-only link `U_ANA`); any other call is kept and echoed.
+async fn chat_service() -> (u16, Sent) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sent: Sent = Arc::default();
+    let kept = sent.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
+                let (path, length) = loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                        let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                        let length = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        buf.drain(..end + 4);
+                        break (path, length);
+                    }
+                };
+                while buf.len() < length {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                if path == "/token" || path == "/identify" {
+                    let form = String::from_utf8_lossy(&buf).to_string();
+                    let code = form.split('&').find_map(|p| p.strip_prefix("code=")).unwrap_or_default().to_uppercase();
+                    let body = match path.as_str() {
+                        "/token" => json!({"access_token": format!("AT-{code}"), "expires_in": 3600, "authed_user": {"id": format!("W_{code}")}}),
+                        _ => json!({"access_token": format!("ID-{code}"), "user_id": format!("U_{code}")}),
+                    }
+                    .to_string();
+                    let reply =
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    return;
+                }
+                kept.lock().unwrap().push(serde_json::from_slice(&buf).unwrap_or(Value::Null));
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", buf.len());
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.write_all(&buf).await;
+            });
+        }
+    });
+    (port, sent)
+}
+
+/// `v0=<hex HMAC-SHA256 of "v0:{timestamp}:{body}">`, as Slack signs.
+fn slack_sign(ts: i64, body: &str) -> String {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(SIGNING.as_bytes()).unwrap();
+    mac.update(format!("v0:{ts}:{body}").as_bytes());
+    format!("v0={}", mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// A Slack-style answer: a form whose `payload` is the JSON of a block action, signed. `nonce` makes each one its own.
+fn answer(token: &str, who: &str, choice: &str, nonce: u32) -> (BTreeMap<String, String>, String) {
+    let payload = json!({"type": "block_actions", "user": {"id": who}, "n": nonce,
+        "message": {"blocks": [{"elements": [{"value": token}]}]},
+        "actions": [{"value": token, "block_id": "", "selected_option": {"value": choice}}]});
+    let encoded: String = payload
+        .to_string()
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    let body = format!("payload={encoded}");
+    let ts = Utc::now().timestamp();
+    let headers = [
+        ("content-type", "application/x-www-form-urlencoded".to_string()),
+        ("x-slack-request-timestamp", ts.to_string()),
+        ("x-slack-signature", slack_sign(ts, &body)),
+    ];
+    (headers.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), body)
+}
+
+async fn jobs(k: &Kernel) {
+    while k.run_jobs_once(4).await.unwrap() > 0 {}
+}
+
+async fn drain(k: &Kernel) {
+    while k.dispatch_outbox_once().await.unwrap() > 0 {}
+}
+
+/// S14-7-chat: with chat on in Objectives Settings, the day the upkeep reminds a key result's owner in the app the same
+/// reminder goes to their own Slack account with three buttons; a button runs Check In as them, once, within seven days,
+/// from their own account only, and only while they may still write the key result.
+#[test]
+fn reminder_automation_mints_token_for_owner() {
+    let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(chat_scenario()).await.unwrap() });
+}
+
+async fn chat_scenario() {
+    let url = std::env::var("FERRUM_OBJECTIVES_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_objectives_test".into());
+    let db = Db::connect(DbConfig { url: url.clone(), max_connections: 16, ..Default::default() }).await.expect("connect");
+    sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;").execute(&db.pool).await.expect("reset");
+    let opener = ferrum_kernel::vault::Opener {
+        database_url: url,
+        file: "/nonexistent/root.key".into(),
+        kdf: ferrum_kernel::vault::Kdf { m_kib: 64, t: 1, p: 1 },
+        ..Default::default()
+    };
+    ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
+    let mut packages = ferrum_domain::packages().expect("platform packages");
+    packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
+    packages.extend(ferrum_app_projects::packages().expect("Projects' packages"));
+    let ours: Vec<_> = ferrum_app_objectives::packages()
+        .expect("app packages")
+        .into_iter()
+        .filter(|p| ![ferrum_app_objectives::CONNECTOR_PACKAGE, ferrum_app_objectives::HR_CONNECTOR_PACKAGE].contains(&p.name()))
+        .collect();
+    let own: Vec<String> = ours.iter().map(|p| p.name().to_string()).collect();
+    packages.extend(ours);
+    let catalog = Catalog::from_packages(packages).expect("catalog");
+    let mut hooks = HookRegistry::default();
+    ferrum_domain::register(&mut hooks);
+    hooks.app("erp", &[], ferrum_app_erp::register);
+    ferrum_app_projects::register(&mut hooks);
+    hooks.app("objectives", &[], ferrum_app_objectives::register);
+    hooks.own("objectives", &own);
+    // The chat service is on this machine; a sign-in returns to the server's public address.
+    let settings = KernelSettings { connection_hosts: vec!["127.0.0.1".into()], public_url: Some("https://ferrum.example.test".into()), ..Default::default() };
+    let k = Kernel::boot(db, catalog, hooks, settings, None).await.expect("boot");
+    ferrum_domain::maintenance(&k).await.expect("partitions");
+    let tenant = k
+        .create_tenant(NewTenant {
+            slug: "chatco".into(),
+            name: "Chat Co".into(),
+            admin_email: "admin@chatco.test".into(),
+            admin_password: PASSWORD.into(),
+            admin_name: None,
+            packages: vec!["objectives".into()],
+            settings: Some(json!({"timezone": "UTC"})),
+        })
+        .await
+        .expect("tenant");
+    let session = k.login("chatco", "admin@chatco.test", PASSWORD).await.expect("login");
+    let admin = k.load_ctx(tenant, session.user, Some(session.token_version), "it".into()).await.expect("ctx");
+    let today = Utc::now().date_naive();
+    let mut people = BTreeMap::new();
+    for who in ["ana", "ben", "cara"] {
+        let id = k.create_user(&admin, &format!("{who}@chatco.test"), who, Some(PASSWORD), &["Objectives Owner".to_string()], false).await.unwrap();
+        people.insert(who, id);
+    }
+    let as_user = |who: &'static str| {
+        let (k, id) = (k.clone(), people[who]);
+        async move { k.load_ctx(tenant, id, None, "it".into()).await.unwrap() }
+    };
+    let (ana, cara) = (as_user("ana").await, as_user("cara").await);
+
+    // ───────────── the chat connection: Comms' `chat_slack`'s shape, on a stand-in service ─────────────
+    let (port, sent) = chat_service().await;
+    let base = format!("http://127.0.0.1:{port}");
+    let verify = json!({"type": "signature", "header": "x-slack-signature", "prefix": "v0=", "secret": "signing",
+        "timestamp_header": "x-slack-request-timestamp", "base": "v0:{timestamp}:{body}"});
+    let identify = json!({"authorize_url": "https://slack.test/openid/connect/authorize", "token_url": format!("{base}/identify"),
+        "scopes": ["openid"], "account_at": "/user_id"});
+    let act = json!({"token_at": "/actions/0/value", "who_at": "/user/id", "accounts": "chat_slack", "send": "post_to_person", "identify": identify,
+        "params": {"params.confidence": "/actions/0/selected_option/value"}});
+    let provider = json!({"authorize_url": "https://slack.test/oauth/authorize", "token_url": format!("{base}/token"), "client_id": "ferrum",
+        "client_secret": "client", "account_at": "/authed_user/id"});
+    let operations = json!({"post_to_person": {"method": "POST", "path": "/post", "inputs": ["account", "token", "text", "options"],
+        "body": "{\"to\": {{ inputs.account | json }}, \"value\": {{ inputs.token | json }}, \"text\": {{ inputs.text | json }}}"}});
+    let description = json!({"base": base, "auth": {"type": "oauth", "owner": "workspace", "provider": provider}, "roles": ["Objectives Owner"],
+        "inbound": {"verify": verify, "json_in": "payload", "act": act}, "operations": operations});
+    let def: ConnectionInput = serde_json::from_value(
+        json!({"name": "chat_slack", "label": "chat_slack", "description": description, "secrets": {"signing": SIGNING, "client": "client"}, "enabled": true}),
+    )
+    .unwrap();
+    let chat = k.save_connection_def(&admin, None, &def).await.expect("the connection");
+    // The workspace's own sign-in by an administrator; then each person links their own account, themselves.
+    let start = Uuid::now_v7();
+    let url = k.connect_start(&admin, chat, start).await.unwrap();
+    let state = reqwest_free_state(&url);
+    k.connect_finish(&admin, start, &state, Some("bot"), None).await.expect("the workspace's sign-in");
+    for who in ["ana", "ben", "cara"] {
+        let me = k.load_ctx(tenant, people[who], None, "it".into()).await.unwrap();
+        let session = Uuid::now_v7();
+        let url = k.link_start_on(&me, chat, session, None).await.unwrap();
+        k.connect_finish(&me, session, &reqwest_free_state(&url), Some(who), None).await.expect("linked");
+    }
+
+    // ───────────── a key result of Ana's, eight days without a check-in ─────────────
+    let objective = |who: &Ctx, owner: &str, title: &str| {
+        let (k, who) = (k.clone(), who.clone());
+        let v =
+            json!({"title": title, "owner": owner, "starts_on": (today - Duration::days(30)).to_string(), "ends_on": (today + Duration::days(60)).to_string()});
+        async move { uid(&k.insert(&who, "Objective", obj(v)).await.unwrap()["id"]) }
+    };
+    let key_result = |who: &Ctx, objective: Uuid, title: &str, owner: Option<&str>| {
+        let (k, who) = (k.clone(), who.clone());
+        let mut v = json!({"objective": objective.to_string(), "title": title, "start_value": "0", "target_value": "10"});
+        if let Some(o) = owner {
+            v["owner"] = json!(o);
+        }
+        async move { uid(&k.insert(&who, "KeyResult", obj(v)).await.unwrap()["id"]) }
+    };
+    // As if its last check-in, its last reminder and its last chat reminder were eight days ago (a day earlier for a check-in made).
+    let late = |kr: Uuid| {
+        let k = k.clone();
+        async move {
+            let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+            sqlx::query(
+                "update e_key_result set last_check_in = $3::date - 8, reminded_on = reminded_on - 8, chat_reminded_on = chat_reminded_on - 8 \
+                 where tenant_id = $1 and id = $2",
+            )
+            .bind(tenant)
+            .bind(kr)
+            .bind(today)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query("update e_check_in set \"date\" = \"date\" - 1 where tenant_id = $1 and key_result = $2 and \"date\" = $3")
+                .bind(tenant)
+                .bind(kr)
+                .bind(today)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let set_chat = |value: &'static str| {
+        let (k, admin) = (k.clone(), admin.clone());
+        async move {
+            let rows = k.list(&admin, "ObjectivesSettings", &ListQuery::default()).await.unwrap().rows;
+            match rows.first() {
+                Some(r) => drop(k.update(&admin, "ObjectivesSettings", uid(&r["id"]), obj(json!({"chat": value})), None).await.unwrap()),
+                None => drop(k.insert(&admin, "ObjectivesSettings", obj(json!({"chat": value}))).await.unwrap()),
+            }
+        }
+    };
+    let upkeep = || {
+        let k = k.clone();
+        async move {
+            ferrum_app_objectives::maintenance(&k, tenant).await.expect("upkeep");
+            drain(&k).await;
+            jobs(&k).await;
+        }
+    };
+    let posts = || sent.lock().unwrap().len();
+    let tokens = || {
+        let k = k.clone();
+        async move {
+            let mut tx = k.db.system_tx().await.unwrap();
+            let rows: Vec<Uuid> =
+                sqlx::query_scalar("select for_user from action_token where capability = 'objectives.key_result.check_in'").fetch_all(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            rows
+        }
+    };
+    let check_ins = |kr: Uuid| {
+        let k = k.clone();
+        let admin = admin.clone();
+        async move {
+            let filters = ferrum_kernel::query::parse_filters(&json!({"key_result": kr.to_string()})).unwrap();
+            let mut rows = k.list(&admin, "CheckIn", &ListQuery { filters, ..Default::default() }).await.unwrap().rows;
+            rows.sort_by_key(|r| r["created_at"].as_str().unwrap_or_default().to_string());
+            rows
+        }
+    };
+    let reminders = |kr: Uuid| {
+        let k = k.clone();
+        async move {
+            let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+            sqlx::query_scalar::<_, i64>("select count(*) from notification where tenant_id = $1 and record_id = $2 and kind = 'objectives.check_in'")
+                .bind(tenant)
+                .bind(kr)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+        }
+    };
+    let answered = |token: String, who: &'static str, choice: &'static str, nonce: u32| {
+        let k = k.clone();
+        async move {
+            let (h, body) = answer(&token, who, choice, nonce);
+            k.connection_inbound(chat, &h, &BTreeMap::new(), body.as_bytes()).await.unwrap();
+            jobs(&k).await;
+        }
+    };
+    let ana_objective = objective(&ana, "ana@chatco.test", "Keep the pipeline healthy").await;
+    let kr = key_result(&ana, ana_objective, "Calls made", Some("ana@chatco.test")).await;
+    // Backdated by the engine's own hand: `last_check_in` is not typed.
+    {
+        let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("update e_key_result set last_check_in = $3::date - 8 where tenant_id = $1 and id = $2")
+            .bind(tenant)
+            .bind(kr)
+            .bind(today)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 1. Chat on: one post to Ana's own account, one token made for her, the day and whom kept on the key result.
+    set_chat("Slack").await;
+    upkeep().await;
+    assert_eq!(posts(), 1, "one reminder in chat");
+    let post = sent.lock().unwrap()[0].clone();
+    assert_eq!((post["to"].as_str(), post["text"].as_str()), (Some("U_ANA"), Some("Time to check in on Calls made")), "{post}");
+    let token = post["value"].as_str().unwrap_or_default().to_string();
+    assert!(!token.is_empty() && token != kr.to_string(), "a token, not the key result's id");
+    assert_eq!(tokens().await, vec![people["ana"]], "one token, for Ana");
+    let r = k.get(&admin, "KeyResult", kr, false).await.unwrap();
+    assert_eq!((r["chat_reminded_on"].as_str(), r["chat_remind_to"].as_str()), (Some(today.to_string().as_str()), Some("ana@chatco.test")));
+    assert_eq!(reminders(kr).await, 1, "and the reminder in the app, as before");
+
+    // 2. The upkeep again the same day, and an ordinary save of the key result between: still one post, one token.
+    k.update(&ana, "KeyResult", kr, obj(json!({"title": "Calls made today"})), None).await.expect("a plain save");
+    upkeep().await;
+    assert_eq!((posts(), tokens().await.len()), (1, 1), "the same day is one reminder; a save that changes nothing of it sends nothing");
+
+    // 3. Ana's answer: one check-in of today, made by her, with the confidence she pressed.
+    answered(token.clone(), "U_ANA", "At Risk", 0).await;
+    let made = check_ins(kr).await;
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(
+        (made[0]["confidence"].as_str(), made[0]["author"].as_str(), made[0]["date"].as_str()),
+        (Some("At Risk"), Some("ana@chatco.test"), Some(today.to_string().as_str()))
+    );
+    assert_eq!(k.get(&admin, "KeyResult", kr, false).await.unwrap()["confidence"], json!("At Risk"));
+
+    // 4. The same answer again does nothing: a button works once.
+    answered(token, "U_ANA", "At Risk", 1).await;
+    assert_eq!(check_ins(kr).await.len(), 1);
+
+    // 5. A fresh reminder; Ben answers with Ana's token from his own account: nothing; then Ana: one more, Off Track.
+    late(kr).await;
+    upkeep().await;
+    assert_eq!((posts(), tokens().await.len()), (2, 2), "a new day's reminder is a new token");
+    let second = sent.lock().unwrap()[1]["value"].as_str().unwrap_or_default().to_string();
+    answered(second.clone(), "U_BEN", "Off Track", 2).await;
+    assert_eq!(check_ins(kr).await.len(), 1, "another account's answer does nothing");
+    answered(second, "U_ANA", "Off Track", 3).await;
+    let made = check_ins(kr).await;
+    assert_eq!((made.len(), made[1]["confidence"].as_str()), (2, Some("Off Track")));
+    assert_eq!(k.get(&admin, "KeyResult", kr, false).await.unwrap()["confidence"], json!("Off Track"));
+
+    // 6. Chat off: the reminder in the app, no post, the chat day unchanged.
+    late(kr).await;
+    let (before_posts, before_in_app, chat_day) =
+        (posts(), reminders(kr).await, k.get(&admin, "KeyResult", kr, false).await.unwrap()["chat_reminded_on"].clone());
+    set_chat("").await;
+    upkeep().await;
+    assert_eq!((posts(), reminders(kr).await), (before_posts, before_in_app + 1), "reminded in the app only");
+    assert_eq!(k.get(&admin, "KeyResult", kr, false).await.unwrap()["chat_reminded_on"], json!((today - Duration::days(8)).to_string()));
+
+    // 7. A reminder, then Ana loses her right to write the key result: her answer is refused and nothing is written.
+    set_chat("Slack").await;
+    late(kr).await;
+    upkeep().await;
+    assert_eq!(posts(), before_posts + 1);
+    let third = sent.lock().unwrap().last().unwrap()["value"].as_str().unwrap_or_default().to_string();
+    let checked = check_ins(kr).await.len();
+    k.update(&admin, "KeyResult", kr, obj(json!({"owner": "ben@chatco.test"})), None).await.expect("another owner");
+    k.set_user_roles(&admin, people["ana"], &["Objectives Viewer".to_string()]).await.unwrap();
+    answered(third, "U_ANA", "On Track", 4).await;
+    assert_eq!(check_ins(kr).await.len(), checked, "a person who lost the right since the reminder is refused");
+
+    // 8. A key result with no owner of its own: its objective's owner, Cara, is reminded.
+    let cara_objective = objective(&cara, "cara@chatco.test", "Open the new office").await;
+    let kr2 = key_result(&cara, cara_objective, "Desks fitted", None).await;
+    {
+        let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("update e_key_result set last_check_in = $3::date - 8 where tenant_id = $1 and id = $2")
+            .bind(tenant)
+            .bind(kr2)
+            .bind(today)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let before = posts();
+    upkeep().await;
+    assert_eq!(posts(), before + 1);
+    let post = sent.lock().unwrap().last().unwrap().clone();
+    assert_eq!(post["to"], json!("U_CARA"), "{post}");
+    assert_eq!(k.get(&admin, "KeyResult", kr2, false).await.unwrap()["chat_remind_to"], json!("cara@chatco.test"));
+}
+
+/// The `state` of a sign-in address the platform made.
+fn reqwest_free_state(url: &str) -> String {
+    url.split(['?', '&']).find_map(|p| p.strip_prefix("state=")).unwrap_or_default().to_string()
 }

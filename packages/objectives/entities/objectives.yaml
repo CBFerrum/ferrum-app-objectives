@@ -155,6 +155,8 @@
     - {name: measure_by_projects, type: check, label: Measured by Its Projects, description: "Its value is the average completion (%) of the projects listed below, read with its owner's rights: each day, and at each check-in. Use an Increase from 0 to 100"}
     - {name: check_in_every, type: int, default: 7, label: Check In Every (Days), description: "Days without a check-in before its owner is reminded; 0 for never. One measured from the records needs no reminding"}
     - {name: reminded_on, type: date, read_only: true, no_copy: true, description: "When its owner was last reminded to check in"}
+    - {name: chat_reminded_on, type: date, read_only: true, hidden: true, no_copy: true, description: "The day its owner was last reminded in chat"}
+    - {name: chat_remind_to, type: email, read_only: true, hidden: true, no_copy: true, description: "Whom that reminder went to: its owner, else its objective's"}
     - {name: measured_on, type: date, read_only: true, no_copy: true, hidden: true}
     - {name: score, type: percent, read_only: true, no_copy: true, description: "Its progress when its objective closed"}
     - {name: score_on_scale, type: data, read_only: true, no_copy: true, label: Scored, description: "Its score on the workspace's scale when its objective closed"}
@@ -205,3 +207,4 @@
     - {name: scale, type: select, options: ["0 to 100", "0.0 to 1.0", "1 to 5", "Letters"], default: "0 to 100", required: true, description: "0.0 to 1.0 is scoring as many teams grade objectives and key results; 1 to 5 runs evenly from 1 (nothing) to 5 (all); Letters are A from 90, B from 80, C from 70, D from 60, F below"}
     - {name: progress_from, type: percent, default: 40, required: true, label: Progress Made From, description: "A score from here is Progress Made; below it, Missed"}
     - {name: achieved_from, type: percent, default: 70, required: true, label: Achieved From, description: "A score from here is Achieved"}
+    - {name: chat, type: select, options: ["", Slack], default: "", label: Remind in Chat, description: "Slack: a key result's owner is also reminded in Slack, with buttons that check in for them. They link their Slack account once, under their own connections"}
