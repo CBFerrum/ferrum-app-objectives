@@ -229,17 +229,19 @@ async fn scenario() {
     assert!(t.add(&asha, uid(&draft["id"]), asha_review).await.is_err(), "a draft objective");
 
     // ───────────── a_submitted_appraisal_takes_nothing ─────────────
-    let ap = t.get(&hr, "Appraisal", omar_review).await;
-    let scores = |field: &str, v: &[&str]| {
+    // Each save is made from the appraisal as it stands: the employee changes their scores only, the manager theirs.
+    let scores = |ap: &Doc, field: &str, v: &[&str]| {
         let mut goals = ap["goals"].as_array().unwrap().clone();
         for (g, s) in goals.iter_mut().zip(v) {
             g[field] = json!(s);
         }
-        json!({"goals": goals})
+        obj(json!({"goals": goals}))
     };
-    t.k.update(&omar, "Appraisal", omar_review, obj(scores("self_score", &["5", "4"])), None).await.expect("self scores");
+    let ap = t.get(&hr, "Appraisal", omar_review).await;
+    t.k.update(&omar, "Appraisal", omar_review, scores(&ap, "self_score", &["5", "4"]), None).await.expect("self scores");
     t.k.run_action(&omar, "Appraisal", omar_review, "submit_self_review", json!({})).await.expect("sent on");
-    t.k.update(&maya, "Appraisal", omar_review, obj(scores("manager_score", &["4", "3"])), None).await.expect("manager scores");
+    let ap = t.get(&hr, "Appraisal", omar_review).await;
+    t.k.update(&maya, "Appraisal", omar_review, scores(&ap, "manager_score", &["4", "3"]), None).await.expect("manager scores");
     t.k.run_action(&maya, "Appraisal", omar_review, "complete_manager_review", json!({})).await.expect("for sign-off");
     k.submit(&hr, "Appraisal", omar_review, None).await.expect("submitted");
     let late = t.add(&omar, omars, omar_review).await;
