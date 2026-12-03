@@ -10,6 +10,54 @@
   fields:
     - {name: person, type: email, required: true, in_list: true}
 
+- name: ObjectiveSupport
+  label: Supported Objective
+  kind: child
+  fields:
+    - {name: objective, type: link, to: Objective, required: true, in_list: true}
+    - {name: weight, type: decimal, default: 1, min: "0", in_list: true, description: "How much this objective counts towards that one, against the others there; 0 for not at all"}
+
+- name: ObjectiveTemplateResult
+  label: Template Key Result
+  kind: child
+  fields:
+    - {name: title, type: data, required: true, in_list: true}
+    - {name: kind, type: select, options: [Increase, Decrease, Milestone, Keep Above, Keep Below, Stay Within], default: Increase, required: true, in_list: true}
+    - {name: start_value, type: decimal, default: 0}
+    - {name: target_value, type: decimal, default: 1}
+    - {name: unit, type: data}
+    - {name: weight, type: decimal, default: 1, min: "0"}
+
+- name: ObjectiveTemplate
+  label: Objective Template
+  label_plural: Objective Templates
+  kind: master
+  module: objectives
+  agent: {money: false, decides: false, sends: false}
+  title_field: template_name
+  description: "An objective with its usual key results, to start from. Use It makes a draft objective of your own."
+  fields:
+    - {name: template_name, type: data, label: Name, required: true, unique: true, in_list: true}
+    - {name: level, type: select, options: [Company, Team, Person], in_list: true, in_filter: true}
+    - {name: about, type: text, description: "When to use it"}
+    - {name: key_results, type: table, of: ObjectiveTemplateResult, required: true}
+  actions:
+    - name: use_template
+      label: Use It
+      permission: read
+      params:
+        - {name: title, label: Objective, type: data, description: "Empty: the template's name"}
+        - {name: cycle, label: Cycle, type: link, to: OkrCycle, description: "Empty: the default cycle"}
+        - {name: starts_on, label: Starts On, type: date, description: "Empty: the cycle's first day"}
+        - {name: ends_on, label: Ends On, type: date, description: "Empty: the cycle's last day"}
+        - {name: parent, label: Aligned To, type: link, to: Objective}
+      contract:
+        effect: transactional_action
+        agent: {money: false, destructive: false, decides: false}
+        returns: {type: object, properties: {objective: {type: string, format: uuid, "x-ferrum-link": Objective}, key_results: {type: integer}}}
+        completion: "A Draft objective owned by the caller exists with the template's key results"
+  list: {columns: [template_name, level], sort: template_name asc}
+
 - name: OkrCycle
   label: Cycle
   label_plural: Cycles
@@ -31,6 +79,18 @@
        contract: {effect: transactional_action, agent: {money: false, destructive: false, decides: false}, completion: "The cycle is Active; asked again on an active cycle it is refused", returns: {type: object, properties: {status: {type: string}, objectives_closed: {type: integer}}}}}
     - {name: close_cycle, label: Close It, permission: write, condition: "doc.status != 'Closed'", confirm: "Close the cycle? Each of its objectives closes with its score, and nothing in it changes after.",
        contract: {effect: transactional_action, agent: {money: false, destructive: false, decides: true}, completion: "The cycle is Closed and each objective in it, and each of their key results, is closed with its score and grade; nothing in it changes after", returns: {type: object, properties: {status: {type: string}, objectives_closed: {type: integer}}}}}
+    - name: carry_forward
+      label: Carry Unfinished Forward
+      permission: write
+      condition: "doc.status == 'Closed'"
+      confirm: "Make a draft in the cycle you name for each objective here that was not achieved?"
+      params:
+        - {name: into, label: Into Cycle, type: link, to: OkrCycle, required: true, description: "A cycle that is not closed and has its dates"}
+      contract:
+        effect: transactional_action
+        agent: {money: false, destructive: false, decides: false}
+        returns: {type: object, properties: {objectives: {type: integer}, key_results: {type: integer}, already_carried: {type: integer}}}
+        completion: "Every objective of this cycle that closed without being Achieved has exactly one continuation in the cycle named: a Draft with its owner, people, alignment and unfinished key results, each starting where it stood"
   list: {columns: [cycle_name, starts_on, ends_on, status, is_default], sort: starts_on desc}
 
 - name: Objective
@@ -45,7 +105,9 @@
     - {name: title, type: data, required: true, in_list: true}
     - {name: owner, type: email, required: true, default_expr: "user.email", in_list: true, in_filter: true, description: "Who answers for it: whoever records it, unless they name someone"}
     - {name: parent, type: link, to: Objective, in_list: true, label: Aligned To, description: "An objective of a higher level, when both have one"}
+    - {name: supports, type: table, of: ObjectiveSupport, label: Also Supports, description: "Other objectives its progress counts towards, besides the one it is aligned to. Each is of a higher level, and its period holds this one's"}
     - {name: cycle, type: link, to: OkrCycle, in_list: true, in_filter: true, description: "The period it is set for; empty: the default cycle"}
+    - {name: continues, type: link, to: Objective, unique: true, read_only: true, no_copy: true, in_filter: true, description: "The objective of an earlier cycle this one carries on from"}
     - {name: level, type: select, options: [Company, Team, Person], in_list: true, in_filter: true, description: "Company above Team above Person: an objective aligns to one of a higher level"}
     - {name: private, type: check, in_filter: true, description: "Only its owner and the people listed see it, its key results and check-ins"}
     - {name: people, type: table, of: ObjectivePerson, description: "Who else sees it when it is private: its team, or whom it is shared with"}
@@ -76,6 +138,7 @@
   fields:
     - {name: objective, type: link, to: Objective, required: true, in_list: true, in_filter: true}
     - {name: objective_private, type: check, fetch_from: objective.private, read_only: true, hidden: true, no_copy: true, description: "Its objective is private (kept in step with it)"}
+    - {name: continues, type: link, to: KeyResult, read_only: true, no_copy: true, description: "The key result of an earlier cycle this one carries on from"}
     - {name: title, type: data, required: true, in_list: true}
     - {name: kind, type: select, options: [Increase, Decrease, Milestone, Keep Above, Keep Below, Stay Within], default: Increase, required: true, in_list: true,
        description: "Increase and Decrease go from the start to the target. Milestone is done or not. Keep Above, Keep Below and Stay Within hold a level: 100% while the latest check-in holds it, 0% while it does not"}
@@ -89,6 +152,7 @@
     - {name: last_check_in, type: date, read_only: true, no_copy: true, description: "The day of its latest check-in"}
     - {name: owner, type: email, in_list: true, in_filter: true, description: "Who checks in on it and is reminded to: its objective's owner, unless someone is named"}
     - {name: measure, type: json, widget: studio_query, label: Measured From, description: "A Studio query of one measure, ungrouped, as a metric is defined. When set, it is measured from the records with its owner's rights: each day, and at each check-in"}
+    - {name: measure_by_projects, type: check, label: Measured by Its Projects, description: "Its value is the average completion (%) of the projects listed below, read with its owner's rights: each day, and at each check-in. Use an Increase from 0 to 100"}
     - {name: check_in_every, type: int, default: 7, label: Check In Every (Days), description: "Days without a check-in before its owner is reminded; 0 for never. One measured from the records needs no reminding"}
     - {name: reminded_on, type: date, read_only: true, no_copy: true, description: "When its owner was last reminded to check in"}
     - {name: measured_on, type: date, read_only: true, no_copy: true, hidden: true}
@@ -97,6 +161,19 @@
     - {name: grade, type: select, options: [Missed, Progress Made, Achieved], read_only: true, no_copy: true, in_list: true, in_filter: true, description: "Its score against the workspace's grades when its objective closed"}
     - {name: measure_error, type: text, read_only: true, no_copy: true, description: "Why it could not be measured from the records the last time the day's measure was taken"}
     - {name: projects, type: table, of: KeyResultProject, description: "The work that moves it"}
+  actions:
+    - name: check_in
+      label: Check In
+      permission: write
+      params:
+        - {name: value, type: data, label: Value, description: "Where it stands now; for a milestone, 1 when it is done"}
+        - {name: confidence, type: select, options: [On Track, At Risk, Off Track], required: true, label: Confidence}
+        - {name: note, type: text, label: Note}
+      contract:
+        effect: transactional_action
+        agent: {money: false, destructive: false, decides: false}
+        returns: {type: object, properties: {check_in: {type: string, format: uuid, "x-ferrum-link": CheckIn}}}
+        completion: "A check-in of today, by the caller, is saved on the key result and its progress follows"
   list: {columns: [objective, title, owner, current_value, target_value, progress, confidence], sort: created_at asc}
 
 - name: CheckIn

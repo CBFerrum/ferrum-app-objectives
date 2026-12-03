@@ -23,12 +23,12 @@
 use crate::obj;
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use ferrum_domain::util::{b, d, elevated, id, money, round, s, sys};
-use ferrum_kernel::{Ctx, Doc, DocHook, Error, HookCtx, Kernel, Result, SiteRequest, Tx, notify};
+use ferrum_domain::util::{b, d, elevated, id, money, round, rows, s, sys};
+use ferrum_kernel::{Ctx, Doc, DocHook, Error, FieldError, HookCtx, Kernel, Result, SiteRequest, Tx, notify};
 use ferrum_studio::spec::Spec;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// The average of `parts` (progress, weight) by their weights, to one decimal; 0 when nothing weighs.
@@ -144,12 +144,20 @@ pub(crate) enum Source {
     /// A metric by name, its value Metrics' own: one composed of others, or converted between
     /// currencies, reads here exactly as it does there. Its definition is never run here.
     Metric(String),
+    /// The average completion of these projects, as the owner reads them.
+    Projects(Vec<Uuid>),
 }
 
 /// What measures a key result: the certified metric it names, only while it is certified, or else a
 /// query of its own.
 pub(crate) async fn source_of(tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<Option<Source>> {
-    let Some(metric) = id(doc, "metric") else { return Ok(measure_of(doc)?.map(|spec| Source::Query(Box::new(spec)))) };
+    let Some(metric) = id(doc, "metric") else {
+        if let Some(spec) = measure_of(doc)? {
+            return Ok(Some(Source::Query(Box::new(spec))));
+        }
+        let ids: Vec<Uuid> = rows(doc, "projects").iter().filter_map(|r| id(r, "project")).collect();
+        return Ok((b(doc, "measure_by_projects") && !ids.is_empty()).then_some(Source::Projects(ids)));
+    };
     let row: Option<(String, Option<String>)> =
         sqlx::query_as("select metric_name, status from e_metric where tenant_id = $1 and id = $2").bind(tenant).bind(metric).fetch_optional(&mut **tx).await?;
     let (name, status) = row.ok_or_else(|| Error::field("metric", "is no metric here"))?;
@@ -189,6 +197,18 @@ async fn measured(k: &Kernel, tx: &mut Tx, tenant: Uuid, owner: &str, source: &S
     let ctx = k.load_ctx(tenant, user, None, "objectives.measure".into()).await?;
     let spec = match source {
         Source::Query(spec) => spec,
+        Source::Projects(ids) => {
+            let (mut sum, mut n) = (Decimal::ZERO, 0);
+            for p in ids {
+                let project =
+                    k.get_tx(&ctx, tx, "Project", *p, false).await.map_err(|e| Error::field("projects", format!("its owner cannot read it: {}", said(&e))))?;
+                if s(&project, "status") != Some("Cancelled") {
+                    sum += d(&project, "proj_percent_complete");
+                    n += 1;
+                }
+            }
+            return Ok(if n == 0 { Decimal::ZERO } else { round(sum / Decimal::from(n), 1) });
+        }
         Source::Metric(name) => {
             return metric_value(k, &ctx, name).await.map_err(|e| Error::field("metric", format!("{name} has no value for its owner: {}", said(&e))));
         }
@@ -237,9 +257,9 @@ pub(crate) async fn upkeep(k: &Kernel, tenant: Uuid) -> Result<()> {
     let schema = k.registry.schema(tenant).await?;
     // Measured from the records: by a query of its own, or by a metric with Metrics' connector.
     let measured = if schema.packages.iter().any(|p| p == crate::CONNECTOR_PACKAGE) {
-        "(jsonb_typeof(kr.measure) is not distinct from 'object' or kr.metric is not null)"
+        "(jsonb_typeof(kr.measure) is not distinct from 'object' or kr.metric is not null or coalesce(kr.measure_by_projects, false))"
     } else {
-        "jsonb_typeof(kr.measure) is not distinct from 'object'"
+        "(jsonb_typeof(kr.measure) is not distinct from 'object' or coalesce(kr.measure_by_projects, false))"
     };
     let ctx = Ctx::system(tenant, schema);
     // The workspace's day, not UTC's.
@@ -313,33 +333,45 @@ pub(crate) async fn upkeep(k: &Kernel, tenant: Uuid) -> Result<()> {
     Ok(())
 }
 
-/// An objective's progress from its key results and the open objectives aligned to it, then its
-/// parent's, up the tree. A private objective is left out of the one above it: that figure is read by people who
-/// may not read the private one, and would show its progress.
+/// What an objective's alignment is walked through: each objective, and the ones it is aligned to (`parent`) or also
+/// supports, one step up.
+const UP: &str = "select id as from_id, parent as to_id from e_objective where tenant_id = $1 and parent is not null \
+                  union all select s.parent_id, s.objective from e_objective__supports s where s.tenant_id = $1";
+
+/// An objective's progress from its key results and the open objectives aligned to it or supporting it, then each
+/// objective above it, once, after everything under it: ancestors are locked in id order (two roll-ups cannot deadlock)
+/// and worked out nearest first. A private objective is left out of the ones above it: that figure is read by people
+/// who may not read the private one, and would show its progress.
 pub(crate) async fn roll_up(k: &Kernel, ctx: &Ctx, tx: &mut Tx, objective: Uuid) -> Result<()> {
-    let mut next = Some(objective);
-    let mut seen = HashSet::new();
-    while let Some(o) = next {
-        if !seen.insert(o) {
-            break;
-        }
+    // ponytail: the walk is bounded at 50 levels; deeper alignment is not rolled up past that.
+    let up: Vec<(Uuid, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "with recursive up(id, depth) as (select $2::uuid, 0 union all select e.to_id, up.depth + 1 from up join ({UP}) e on e.from_id = up.id where up.depth < 50) \
+         select id, max(depth) from up group by id order by max(depth), id"
+    )))
+    .bind(ctx.tenant)
+    .bind(objective)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut ids: Vec<Uuid> = up.iter().map(|(i, _)| *i).collect();
+    ids.sort();
+    sqlx::query("select id from e_objective where tenant_id = $1 and id = any($2) order by id for update")
+        .bind(ctx.tenant)
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await?;
+    for (o, _) in up {
         let parts: Vec<(Option<Decimal>, Option<Decimal>)> = sqlx::query_as(
             "select progress, weight from e_key_result where tenant_id = $1 and objective = $2 \
-             union all select progress, weight from e_objective where tenant_id = $1 and parent = $2 and not coalesce(private, false)",
+             union all select progress, weight from e_objective where tenant_id = $1 and parent = $2 and not coalesce(private, false) \
+             union all select c.progress, s.weight from e_objective__supports s join e_objective c on c.tenant_id = s.tenant_id and c.id = s.parent_id \
+                       where s.tenant_id = $1 and s.objective = $2 and not coalesce(c.private, false)",
         )
         .bind(ctx.tenant)
         .bind(o)
         .fetch_all(&mut **tx)
         .await?;
         let parts: Vec<(Decimal, Decimal)> = parts.into_iter().map(|(p, w)| (p.unwrap_or_default(), w.unwrap_or(Decimal::ONE))).collect();
-        let p = weighted(&parts);
-        k.set_values_tx(ctx, tx, "Objective", o, obj(json!({"progress": money(p)}))).await?;
-        next = sqlx::query_scalar("select parent from e_objective where tenant_id = $1 and id = $2")
-            .bind(ctx.tenant)
-            .bind(o)
-            .fetch_optional(&mut **tx)
-            .await?
-            .flatten();
+        k.set_values_tx(ctx, tx, "Objective", o, obj(json!({"progress": money(weighted(&parts))}))).await?;
     }
     Ok(())
 }
@@ -388,6 +420,7 @@ impl DocHook for ObjectiveHook {
         {
             return Err(Error::field("ends_on", "is after the objective starts"));
         }
+        supports_valid(hc, doc).await?;
         let Some(parent) = id(doc, "parent") else { return Ok(()) };
         let above: Option<(NaiveDate, NaiveDate, Option<String>)> =
             sqlx::query_as("select starts_on, ends_on, level from e_objective where tenant_id = $1 and id = $2")
@@ -412,6 +445,7 @@ impl DocHook for ObjectiveHook {
     }
 
     async fn validate_change(&self, hc: &mut HookCtx<'_>, old: Option<&Doc>, doc: &Doc) -> Result<()> {
+        no_loop(hc, old, doc).await?;
         if hc.ctx.is_system {
             return Ok(());
         }
@@ -455,6 +489,13 @@ impl DocHook for ObjectiveHook {
         {
             roll_up(hc.kernel, &system, hc.tx, before).await?;
         }
+        // Each objective it stopped supporting loses its share.
+        if let Some(old) = old {
+            let now = targets(doc, false);
+            for gone in targets(old, false).into_iter().filter(|t| !now.contains(t)) {
+                roll_up(hc.kernel, &system, hc.tx, gone).await?;
+            }
+        }
         Ok(())
     }
 
@@ -464,6 +505,88 @@ impl DocHook for ObjectiveHook {
         }
         close(hc, doc).await.map(Some)
     }
+}
+
+/// The objectives `doc` counts towards: those it also supports, and its parent when `with_parent`.
+fn targets(doc: &Doc, with_parent: bool) -> Vec<Uuid> {
+    let mut out: Vec<Uuid> = rows(doc, "supports").iter().filter_map(|r| id(r, "objective")).collect();
+    if with_parent && let Some(p) = id(doc, "parent") {
+        out.push(p);
+    }
+    out
+}
+
+/// The rules of `supports`: each target is another objective the saver can read, of a higher level, whose period holds
+/// this one's, listed once, with a weight of 0 or more. Refused on the row.
+async fn supports_valid(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
+    let (me, parent) = (id(doc, "id"), id(doc, "parent"));
+    let rank = |l: Option<&str>| LEVELS.iter().position(|x| Some(*x) == l);
+    let (from, to) = (day(doc, "starts_on"), day(doc, "ends_on"));
+    let (mut seen, mut errors) = (HashSet::new(), vec![]);
+    for (i, row) in rows(doc, "supports").iter().enumerate() {
+        let mut refuse = |field: &str, message: String| errors.push(FieldError::new(field, message).in_row("supports", i));
+        if d(row, "weight") < Decimal::ZERO {
+            refuse("weight", "is 0 or more".into());
+        }
+        let Some(target) = id(row, "objective") else {
+            refuse("objective", "is required".into());
+            continue;
+        };
+        if Some(target) == me {
+            refuse("objective", "is another objective, not this one".into());
+        } else if Some(target) == parent {
+            refuse("objective", "is the one it is aligned to already".into());
+        } else if !seen.insert(target) {
+            refuse("objective", "is listed twice".into());
+        } else {
+            match hc.kernel.get_tx(hc.ctx, hc.tx, "Objective", target, false).await {
+                Err(Error::NotFound(_)) => refuse("objective", "does not exist".into()),
+                Err(e) => return Err(e),
+                Ok(above) => {
+                    if let (Some(mine), Some(theirs)) = (rank(s(doc, "level")), rank(s(&above, "level")))
+                        && theirs >= mine
+                    {
+                        refuse("objective", format!("a {} objective supports one of a higher level than {}", LEVELS[mine], LEVELS[theirs]));
+                    }
+                    if let (Some(f), Some(t), Some(ps), Some(pe)) = (from, to, day(&above, "starts_on"), day(&above, "ends_on"))
+                        && (f < ps || t > pe)
+                    {
+                        refuse("objective", format!("falls within the objective it supports, {ps} to {pe}"));
+                    }
+                }
+            }
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(Error::Validation(errors)) }
+}
+
+/// Whether the alignment of an objective, by its parent or by what it also supports, changed: then the workspace's
+/// alignment lock is taken (two people closing a loop from both ends at once each see none without it), and a loop
+/// through both kinds of link is refused. By whoever saves: the engine's own writes too.
+async fn no_loop(hc: &mut HookCtx<'_>, old: Option<&Doc>, doc: &Doc) -> Result<()> {
+    let (now, before) = (targets(doc, true), old.map(|o| targets(o, true)).unwrap_or_default());
+    let (mut a, mut c) = (now.clone(), before);
+    a.sort();
+    c.sort();
+    if a == c || now.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('objectives.alignment:' || $1::text, 0))").bind(hc.ctx.tenant).execute(&mut **hc.tx).await?;
+    let Some(me) = old.and_then(|o| id(o, "id")) else { return Ok(()) };
+    // The row being saved is not stored yet, so only its targets' own links are walked.
+    let loops: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "with recursive up(id, depth) as (select unnest($2::uuid[]), 1 union all select e.to_id, up.depth + 1 from up join ({UP}) e on e.from_id = up.id where up.depth < 50) \
+         select exists(select 1 from up where id = $3)"
+    )))
+    .bind(hc.ctx.tenant)
+    .bind(&now)
+    .bind(me)
+    .fetch_one(&mut **hc.tx)
+    .await?;
+    if loops {
+        return Err(Error::field("supports", "these objectives (through their own) lead back to this one: that would be a loop"));
+    }
+    Ok(())
 }
 
 /// Levels of objectives, highest first.
@@ -511,8 +634,11 @@ impl DocHook for CycleHook {
         "objectives.cycle"
     }
 
-    async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, _params: &Value) -> Result<Option<Value>> {
+    async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
         let cycle = id(doc, "id").ok_or_else(|| Error::internal("a cycle without an id"))?;
+        if name == "carry_forward" {
+            return carry_forward(hc, cycle, params).await.map(Some);
+        }
         let to = match name {
             "start_cycle" => "Active",
             "close_cycle" => "Closed",
@@ -609,12 +735,49 @@ impl DocHook for KeyResultHook {
         if id(doc, "metric").is_some() && measure_of(doc)?.is_some() {
             return Err(Error::field("measure", "is the certified metric's: leave it empty"));
         }
+        if b(doc, "measure_by_projects") {
+            if measure_of(doc)?.is_some() || id(doc, "metric").is_some() {
+                return Err(Error::field("measure_by_projects", "is measured one way: by a query, a metric or its projects"));
+            }
+            if rows(doc, "projects").iter().all(|r| id(r, "project").is_none()) {
+                return Err(Error::field("projects", "list the projects that measure it"));
+            }
+        }
         Ok(())
+    }
+
+    async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
+        if name != "check_in" {
+            return Ok(None);
+        }
+        let kr = id(doc, "id").ok_or_else(|| Error::internal("a key result without an id"))?;
+        let mut check = obj(json!({"key_result": kr.to_string(), "date": hc.ctx.today().to_string(), "confidence": params["confidence"]}));
+        for k in ["value", "note"] {
+            if let Some(v) = params.get(k).filter(|v| !v.is_null() && v.as_str() != Some("")) {
+                check.insert(k.into(), v.clone());
+            }
+        }
+        // As the caller: the check-in's own rules (who may add one, the period, a closed objective) are theirs.
+        let made = hc.kernel.insert_tx(hc.ctx, hc.tx, "CheckIn", check).await?;
+        Ok(Some(json!({"check_in": made.get("id").cloned().unwrap_or(Value::Null)})))
     }
 
     async fn validate_change(&self, hc: &mut HookCtx<'_>, old: Option<&Doc>, doc: &Doc) -> Result<()> {
         // Whoever sets a measure, or a metric, can read what it counts; its owner's rights measure it.
         let changed = |k: &str| old.is_none_or(|o| o.get(k) != doc.get(k));
+        if (changed("measure_by_projects") || changed("projects")) && b(doc, "measure_by_projects") && !hc.ctx.is_system {
+            for (i, row) in rows(doc, "projects").iter().enumerate() {
+                if let Some(p) = id(row, "project") {
+                    match hc.kernel.get_tx(hc.ctx, hc.tx, "Project", p, false).await {
+                        Err(Error::NotFound(_) | Error::Forbidden(_)) => {
+                            return Err(Error::Validation(vec![FieldError::new("project", "does not exist").in_row("projects", i)]));
+                        }
+                        Err(e) => return Err(e),
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
         if (changed("measure") || changed("metric"))
             && let Some(source) = source_of(hc.tx, hc.ctx.tenant, doc).await?
             && !hc.ctx.is_system
@@ -623,6 +786,7 @@ impl DocHook for KeyResultHook {
                 Source::Query(spec) => {
                     ferrum_studio::query::compile(hc.ctx, spec).map_err(|e| Error::field("measure", format!("does not run: {}", said(&e))))?;
                 }
+                Source::Projects(_) => {}
                 Source::Metric(name) => {
                     metric_value(hc.kernel, hc.ctx, name).await.map_err(|e| Error::field("metric", format!("{name} has no value for you: {}", said(&e))))?;
                 }
@@ -636,7 +800,7 @@ impl DocHook for KeyResultHook {
         // A new measure, or a new owner whose rights read it, is measured now.
         let changed = |k: &str| old.is_none_or(|o| o.get(k) != doc.get(k));
         // A metric no longer certified is not measured here; the day's upkeep keeps why.
-        if (changed("measure") || changed("metric") || changed("owner"))
+        if (changed("measure") || changed("metric") || changed("owner") || changed("measure_by_projects") || changed("projects"))
             && matches!(source_of(hc.tx, hc.ctx.tenant, doc).await, Ok(Some(_)))
             && let Some(kr) = id(doc, "id")
         {
@@ -757,6 +921,238 @@ impl DocHook for CheckInHook {
             roll_up(hc.kernel, &system, hc.tx, o).await?;
         }
         Ok(())
+    }
+}
+
+/// A closed cycle's objectives that were not achieved, each continued once in the cycle `into` as a Draft: its owner,
+/// people, alignment (to the continuation of what it was aligned to, or to what is still open and holds the new dates)
+/// and its unfinished key results, each starting where it stood. Made as the system, on the runner's behalf: who may read
+/// a continuation is who could read the original (`private` and `people` are copied), and the answer is counts only.
+/// The closed cycle is never written. One continuation each: the unique `continues`, and this cycle's row lock that the
+/// action holds.
+async fn carry_forward(hc: &mut HookCtx<'_>, cycle: Uuid, params: &Value) -> Result<Value> {
+    let tenant = hc.ctx.tenant;
+    let into = params["into"].as_str().and_then(|v| v.parse::<Uuid>().ok()).ok_or_else(|| Error::field("into", "is required"))?;
+    if into == cycle {
+        return Err(Error::field("into", "is another cycle than the one carried from"));
+    }
+    let from_status: Option<String> = sqlx::query_scalar("select status from e_okr_cycle where tenant_id = $1 and id = $2 for update")
+        .bind(tenant)
+        .bind(cycle)
+        .fetch_optional(&mut **hc.tx)
+        .await?
+        .flatten();
+    if from_status.as_deref() != Some("Closed") {
+        return Err(Error::invalid("only a closed cycle is carried forward: close it first"));
+    }
+    let target: (String, Option<String>, Option<NaiveDate>, Option<NaiveDate>) =
+        sqlx::query_as("select cycle_name, status, starts_on, ends_on from e_okr_cycle where tenant_id = $1 and id = $2 for update")
+            .bind(tenant)
+            .bind(into)
+            .fetch_optional(&mut **hc.tx)
+            .await?
+            .ok_or_else(|| Error::field("into", "does not exist"))?;
+    let (name, status, from, to) = target;
+    if status.as_deref() == Some("Closed") {
+        return Err(Error::field("into", format!("cycle {name} is closed")));
+    }
+    let (Some(from), Some(to)) = (from, to) else { return Err(Error::field("into", format!("give cycle {name} its dates first"))) };
+    let candidates: Vec<Uuid> = sqlx::query_scalar(
+        "select id from e_objective where tenant_id = $1 and cycle = $2 and status = 'Closed' and grade is distinct from 'Achieved' order by id",
+    )
+    .bind(tenant)
+    .bind(cycle)
+    .fetch_all(&mut **hc.tx)
+    .await?;
+    let existing: Vec<(Uuid, Uuid)> = sqlx::query_as("select continues, id from e_objective where tenant_id = $1 and continues = any($2)")
+        .bind(tenant)
+        .bind(&candidates)
+        .fetch_all(&mut **hc.tx)
+        .await?;
+    let mut carried: HashMap<Uuid, Uuid> = existing.into_iter().collect();
+    let already = carried.len() as i64;
+    let mut pending: Vec<Uuid> = candidates.into_iter().filter(|c| !carried.contains_key(c)).collect();
+    let system = elevated(hc.ctx);
+    let (mut objectives, mut key_results) = (0i64, 0i64);
+    while !pending.is_empty() {
+        let mut docs = HashMap::new();
+        for o in &pending {
+            docs.insert(*o, hc.kernel.get_tx(&system, hc.tx, "Objective", *o, true).await?);
+        }
+        let ready: Vec<Uuid> = pending
+            .iter()
+            .copied()
+            .filter(|o| {
+                let doc = &docs[o];
+                targets(doc, true).iter().all(|t| !docs.contains_key(t))
+            })
+            .collect();
+        if ready.is_empty() {
+            return Err(Error::internal("objectives that lead back to each other cannot be carried forward"));
+        }
+        for o in ready {
+            let doc = &docs[&o];
+            // What a continuation is aligned to: the continuation of that objective, else itself while it is open and holds the dates.
+            let mut resolved: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+            for x in targets(doc, true) {
+                let hit = match carried.get(&x).copied() {
+                    Some(n) => Some(n),
+                    None => {
+                        let open: Option<(Option<String>, NaiveDate, NaiveDate)> =
+                            sqlx::query_as("select status, starts_on, ends_on from e_objective where tenant_id = $1 and id = $2")
+                                .bind(tenant)
+                                .bind(x)
+                                .fetch_optional(&mut **hc.tx)
+                                .await?;
+                        open.filter(|(st, f, t)| st.as_deref() != Some("Closed") && *f <= from && *t >= to).map(|_| x)
+                    }
+                };
+                resolved.insert(x, hit);
+            }
+            let mut new = Doc::new();
+            for k in ["title", "owner", "level", "private", "portfolio", "weight", "notes"] {
+                if let Some(v) = doc.get(k).filter(|v| !v.is_null()) {
+                    new.insert(k.into(), v.clone());
+                }
+            }
+            new.insert("people".into(), json!(rows(doc, "people").iter().filter_map(|r| s(r, "person")).map(|p| json!({"person": p})).collect::<Vec<_>>()));
+            new.insert("cycle".into(), json!(into.to_string()));
+            new.insert("starts_on".into(), json!(from.to_string()));
+            new.insert("ends_on".into(), json!(to.to_string()));
+            new.insert("status".into(), json!("Draft"));
+            new.insert("continues".into(), json!(o.to_string()));
+            if let Some(p) = id(doc, "parent").and_then(|p| resolved[&p]) {
+                new.insert("parent".into(), json!(p.to_string()));
+            }
+            let sup: Vec<Value> = rows(doc, "supports")
+                .iter()
+                .filter_map(|r| {
+                    id(r, "objective")
+                        .and_then(|x| resolved[&x])
+                        .map(|x| json!({"objective": x.to_string(), "weight": r.get("weight").cloned().unwrap_or(json!(1))}))
+                })
+                .collect();
+            new.insert("supports".into(), json!(sup));
+            let made = hc
+                .kernel
+                .insert_tx(&system, hc.tx, "Objective", new)
+                .await
+                .map_err(|e| Error::invalid(format!("objective {o} cannot be carried forward: {}", said(&e))))?;
+            let made = id(&made, "id").ok_or_else(|| Error::internal("an objective without an id"))?;
+            carried.insert(o, made);
+            objectives += 1;
+            let krs: Vec<Uuid> = sqlx::query_scalar("select id from e_key_result where tenant_id = $1 and objective = $2 order by created_at, id")
+                .bind(tenant)
+                .bind(o)
+                .fetch_all(&mut **hc.tx)
+                .await?;
+            for kr in krs {
+                let old = hc.kernel.get_tx(&system, hc.tx, "KeyResult", kr, false).await?;
+                if d(&old, "progress") >= Decimal::ONE_HUNDRED {
+                    continue;
+                }
+                let kind = s(&old, "kind").unwrap_or("Increase");
+                let (start, target) = (d(&old, "start_value"), d(&old, "target_value"));
+                let current = d(&old, "current_value");
+                let (start, target) = match kind {
+                    "Increase" if current >= target => continue,
+                    "Decrease" if current <= target => continue,
+                    "Increase" | "Decrease" => (current, target),
+                    "Milestone" => (Decimal::ZERO, Decimal::ONE),
+                    _ => (start, target),
+                };
+                let mut k = Doc::new();
+                for f in ["title", "kind", "unit", "weight", "owner", "measure", "check_in_every", "metric", "measure_by_projects"] {
+                    if let Some(v) = old.get(f).filter(|v| !v.is_null()) {
+                        k.insert(f.into(), v.clone());
+                    }
+                }
+                k.insert(
+                    "projects".into(),
+                    json!(rows(&old, "projects").iter().filter_map(|r| id(r, "project")).map(|p| json!({"project": p.to_string()})).collect::<Vec<_>>()),
+                );
+                k.insert("start_value".into(), money(start));
+                k.insert("target_value".into(), money(target));
+                k.insert("objective".into(), json!(made.to_string()));
+                k.insert("continues".into(), json!(kr.to_string()));
+                hc.kernel
+                    .insert_tx(&system, hc.tx, "KeyResult", k)
+                    .await
+                    .map_err(|e| Error::invalid(format!("a key result of objective {o} cannot be carried forward: {}", said(&e))))?;
+                key_results += 1;
+            }
+        }
+        pending.retain(|o| !carried.contains_key(o));
+    }
+    Ok(json!({"objectives": objectives, "key_results": key_results, "already_carried": already}))
+}
+
+/// The library: a template's Use It makes a Draft objective of the caller's own from it, with its key results, in one
+/// transaction and by the caller's own rights (an objective and key results are created as the caller).
+pub struct TemplateHook;
+
+#[async_trait]
+impl DocHook for TemplateHook {
+    fn name(&self) -> &'static str {
+        "objectives.template"
+    }
+
+    async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
+        if name != "use_template" {
+            return Ok(None);
+        }
+        let text = |k: &str| params[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        let cycle = match text("cycle").and_then(|c| c.parse::<Uuid>().ok()) {
+            Some(c) => Some(c),
+            None => {
+                sqlx::query_scalar("select id from e_okr_cycle where tenant_id = $1 and is_default order by created_at, id limit 1")
+                    .bind(hc.ctx.tenant)
+                    .fetch_optional(&mut **hc.tx)
+                    .await?
+            }
+        };
+        let span: Option<(Option<NaiveDate>, Option<NaiveDate>)> = match cycle {
+            Some(c) => {
+                sqlx::query_as("select starts_on, ends_on from e_okr_cycle where tenant_id = $1 and id = $2")
+                    .bind(hc.ctx.tenant)
+                    .bind(c)
+                    .fetch_optional(&mut **hc.tx)
+                    .await?
+            }
+            None => None,
+        };
+        let date = |k: &str, from_cycle: Option<NaiveDate>| text(k).or_else(|| from_cycle.map(|d| d.to_string()));
+        let starts = date("starts_on", span.and_then(|c| c.0)).ok_or_else(|| Error::field("starts_on", "give a date, or a cycle that has its dates"))?;
+        let ends = date("ends_on", span.and_then(|c| c.1)).ok_or_else(|| Error::field("ends_on", "give a date, or a cycle that has its dates"))?;
+        let mut new = Doc::new();
+        new.insert("title".into(), json!(text("title").or_else(|| s(doc, "template_name").map(str::to_string))));
+        if let Some(v) = doc.get("level").filter(|v| !v.is_null()) {
+            new.insert("level".into(), v.clone());
+        }
+        if let Some(c) = cycle {
+            new.insert("cycle".into(), json!(c.to_string()));
+        }
+        if let Some(p) = text("parent") {
+            new.insert("parent".into(), json!(p));
+        }
+        new.insert("starts_on".into(), json!(starts));
+        new.insert("ends_on".into(), json!(ends));
+        new.insert("status".into(), json!("Draft"));
+        let made = hc.kernel.insert_tx(hc.ctx, hc.tx, "Objective", new).await?;
+        let made = id(&made, "id").ok_or_else(|| Error::internal("an objective without an id"))?;
+        let mut n = 0;
+        for row in rows(doc, "key_results") {
+            let mut k = Doc::new();
+            for f in ["title", "kind", "start_value", "target_value", "unit", "weight"] {
+                if let Some(v) = row.get(f).filter(|v| !v.is_null()) {
+                    k.insert(f.into(), v.clone());
+                }
+            }
+            k.insert("objective".into(), json!(made.to_string()));
+            hc.kernel.insert_tx(hc.ctx, hc.tx, "KeyResult", k).await?;
+            n += 1;
+        }
+        Ok(Some(json!({"objective": made.to_string(), "key_results": n})))
     }
 }
 

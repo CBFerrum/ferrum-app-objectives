@@ -76,6 +76,10 @@ impl T {
     }
 }
 
+async fn kr_of(t: &T, who: &Ctx, objective: Uuid, title: &str) -> Uuid {
+    uid(&t.insert(who, "KeyResult", json!({"objective": objective.to_string(), "title": title, "start_value": "0", "target_value": "10"})).await["id"])
+}
+
 fn refused<V: std::fmt::Debug>(r: Result<V, Error>, kind: &str, says: &str) {
     let msg = format!("{r:?}");
     let ok = matches!(
@@ -425,6 +429,15 @@ async fn scenario() {
     assert_eq!(t.progress("Objective", rolled).await, 75.0, "opened, it counts: (100 + 50) / 2");
     t.k.update(&owner, "Objective", hidden, obj(json!({"private": true})), None).await.expect("private again");
     assert_eq!(t.progress("Objective", rolled).await, 100.0, "private again, it leaves the figure");
+    // Who may close and grade: those who may write the objective. A viewer, one who is on it as a person only, and an
+    // owner with no place on it cannot; nobody sets a grade or a score by hand.
+    for (who, name) in [(&viewer, "a viewer"), (&insider, "a person on it who only reads"), (&other_owner, "an owner with no place on it")] {
+        let closed = t.k.run_action(who, "Objective", hidden, "close_objective", Value::Null).await;
+        assert!(closed.is_err(), "{name} cannot close a private objective: {closed:?}");
+    }
+    let by_hand = t.k.update(&owner, "Objective", hidden, obj(json!({"grade": "Achieved", "score": "100"})), None).await;
+    let still = t.get("Objective", hidden).await;
+    assert!(still["grade"].is_null() && still["status"] == "Active", "a grade is given by closing, not typed: {by_hand:?} {still:?}");
     // Key results that hold a level: all or nothing by the latest check-in.
     let level = uid(&t.insert(&owner, "Objective", objective("Stay up", None, q_start, q_end)).await["id"]);
     let uptime = uid(&t
@@ -467,10 +480,354 @@ async fn scenario() {
         got.push((dec(&r["score"]), r["grade"].as_str().unwrap_or_default().to_string()));
     }
     assert_eq!(got, vec![(0.0, "Missed".to_string()), (100.0, "Achieved".to_string()), (100.0, "Achieved".to_string())]);
+    // An objective that supports several others: its progress counts towards each, by the weight it names there.
+    let aligned = |title: &str, level: &str, parent: Option<Uuid>| {
+        let mut v = objective(title, parent, q_start, q_end);
+        v.as_object_mut().unwrap().insert("level".into(), json!(level));
+        v
+    };
+    let comp_a = uid(&t.insert(&owner, "Objective", aligned("Company A", "Company", None)).await["id"]);
+    let comp_b = uid(&t.insert(&owner, "Objective", aligned("Company B", "Company", None)).await["id"]);
+    let kr_a = kr_of(&t, &owner, comp_a, "A's own").await;
+    kr_of(&t, &owner, comp_b, "B's own").await;
+    t.insert(&owner, "CheckIn", check(kr_a, today, "10", "On Track")).await;
+    let team = uid(&t.insert(&owner, "Objective", aligned("Team", "Team", Some(comp_a))).await["id"]);
+    let kr_team = kr_of(&t, &owner, team, "Team's").await;
+    t.insert(&owner, "CheckIn", check(kr_team, today, "5", "On Track")).await;
+    assert_eq!((t.progress("Objective", comp_a).await, t.progress("Objective", comp_b).await), (75.0, 0.0));
+    t.k.update(&owner, "Objective", team, obj(json!({"supports": [{"objective": comp_b.to_string(), "weight": "2"}]})), None).await.expect("supports B");
+    assert_eq!((t.progress("Objective", comp_a).await, t.progress("Objective", comp_b).await), (75.0, 33.3), "B: (0 x 1 + 50 x 2) / 3");
+    t.insert(&owner, "CheckIn", check(kr_team, today, "10", "On Track")).await;
+    assert_eq!((t.progress("Objective", comp_a).await, t.progress("Objective", comp_b).await), (100.0, 66.7));
+    t.k.update(&owner, "Objective", team, obj(json!({"supports": []})), None).await.expect("dropped");
+    assert_eq!((t.progress("Objective", comp_a).await, t.progress("Objective", comp_b).await), (100.0, 0.0), "dropping a support takes its progress back");
+    // A diamond: C is aligned to A2 and supports B2, both aligned to T2: T2 is worked out once, after both.
+    let top = uid(&t.insert(&owner, "Objective", aligned("T2", "Company", None)).await["id"]);
+    let a2 = uid(&t.insert(&owner, "Objective", aligned("A2", "Team", Some(top))).await["id"]);
+    let b2 = uid(&t.insert(&owner, "Objective", aligned("B2", "Team", Some(top))).await["id"]);
+    kr_of(&t, &owner, b2, "B2's own").await;
+    let mut c2_doc = aligned("C2", "Person", Some(a2));
+    c2_doc.as_object_mut().unwrap().insert("supports".into(), json!([{"objective": b2.to_string(), "weight": "1"}]));
+    let c2 = uid(&t.insert(&owner, "Objective", c2_doc).await["id"]);
+    let kr_c2 = kr_of(&t, &owner, c2, "C2's").await;
+    t.insert(&owner, "CheckIn", check(kr_c2, today, "6", "On Track")).await;
+    let mut got = vec![];
+    for o in [a2, b2, top] {
+        got.push(t.progress("Objective", o).await);
+    }
+    assert_eq!(got, vec![60.0, 30.0, 45.0], "A2 = C2; B2 = (0 + 60) / 2; T2 = (60 + 30) / 2");
+    // No loop, through supports alone or through a parent and a supports together.
+    let x = uid(&t.insert(&owner, "Objective", objective("Loop X", None, q_start, q_end)).await["id"]);
+    let mut y_doc = objective("Loop Y", None, q_start, q_end);
+    y_doc.as_object_mut().unwrap().insert("supports".into(), json!([{"objective": x.to_string()}]));
+    let y = uid(&t.insert(&owner, "Objective", y_doc).await["id"]);
+    refused(t.k.update(&owner, "Objective", x, obj(json!({"supports": [{"objective": y.to_string()}]})), None).await, "invalid", "loop");
+    let kid = uid(&t.insert(&owner, "Objective", objective("Loop kid", Some(x), q_start, q_end)).await["id"]);
+    refused(t.k.update(&owner, "Objective", x, obj(json!({"supports": [{"objective": kid.to_string()}]})), None).await, "invalid", "loop");
+    // Two people closing a loop from both ends at once: exactly one is refused, and the graph has no loop.
+    let (u, v) = (
+        uid(&t.insert(&owner, "Objective", objective("Race U", None, q_start, q_end)).await["id"]),
+        uid(&t.insert(&owner, "Objective", objective("Race V", None, q_start, q_end)).await["id"]),
+    );
+    let save = |from: Uuid, to: Uuid| {
+        let (k, who) = (t.k.clone(), owner.clone());
+        async move { k.update(&who, "Objective", from, obj(json!({"supports": [{"objective": to.to_string()}]})), None).await }
+    };
+    // The alignment lock held by someone else: a save that changes alignment waits for it (seen blocked, not slept on).
+    let mut held = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('objectives.alignment:' || $1::text, 0))").bind(t.tenant).execute(&mut *held).await.unwrap();
+    let waiting = tokio::spawn(save(u, v));
+    loop {
+        let blocked: i64 =
+            sqlx::query_scalar("select count(*) from pg_locks where locktype = 'advisory' and not granted").fetch_one(&t.k.db.pool).await.unwrap();
+        if blocked > 0 {
+            break;
+        }
+        assert!(!waiting.is_finished(), "a save that changes alignment must wait for the alignment lock");
+        tokio::task::yield_now().await;
+    }
+    held.commit().await.unwrap();
+    waiting.await.unwrap().expect("U supports V, once the lock is free");
+    refused(save(v, u).await, "invalid", "loop");
+    let (p, q2) = (
+        uid(&t.insert(&owner, "Objective", objective("Race P", None, q_start, q_end)).await["id"]),
+        uid(&t.insert(&owner, "Objective", objective("Race Q", None, q_start, q_end)).await["id"]),
+    );
+    let (r1, r2) = tokio::join!(save(p, q2), save(q2, p));
+    assert_eq!([r1.is_ok(), r2.is_ok()].iter().filter(|ok| **ok).count(), 1, "one of two crossing saves is refused: {r1:?} {r2:?}");
+    // The rules of alignment hold for supports as for the parent.
+    let team2 = uid(&t.insert(&owner, "Objective", aligned("Team 2", "Team", Some(comp_a))).await["id"]);
+    let person = uid(&t.insert(&owner, "Objective", aligned("Person", "Person", None)).await["id"]);
+    let short = uid(&t
+        .insert(&owner, "Objective", {
+            let mut v = aligned("Short", "Company", None);
+            v["ends_on"] = json!((q_end - Duration::days(30)).to_string());
+            v
+        })
+        .await["id"]);
+    let cfo_private = uid(&t
+        .insert(&other_owner, "Objective", {
+            let mut v = aligned("CFO's own", "Company", None);
+            v.as_object_mut().unwrap().extend(obj(json!({"private": true, "owner": "cfo@goals.test"})));
+            v
+        })
+        .await["id"]);
+    let supports = |rows: Value| obj(json!({"supports": rows}));
+    let row = |o: Uuid| json!({"objective": o.to_string()});
+    refused(t.k.update(&owner, "Objective", team2, supports(json!([row(person)])), None).await, "invalid", "higher level");
+    refused(t.k.update(&owner, "Objective", team2, supports(json!([row(short)])), None).await, "invalid", "falls within");
+    refused(t.k.update(&owner, "Objective", team2, supports(json!([row(team2)])), None).await, "invalid", "another objective");
+    refused(t.k.update(&owner, "Objective", team2, supports(json!([row(comp_a)])), None).await, "invalid", "aligned to");
+    refused(t.k.update(&owner, "Objective", team2, supports(json!([row(comp_b), row(comp_b)])), None).await, "invalid", "listed twice");
+    refused(t.k.update(&owner, "Objective", team2, supports(json!([row(cfo_private)])), None).await, "invalid", "does not exist");
+    // A private supporter stays private: it is left out of what it supports, and not shown to those who cannot read it.
+    let before = t.progress("Objective", comp_b).await;
+    let mut shy = aligned("Shy team", "Team", None);
+    shy.as_object_mut().unwrap().extend(obj(json!({"private": true, "supports": [row(comp_b)]})));
+    let shy = uid(&t.insert(&owner, "Objective", shy).await["id"]);
+    let shy_kr = kr_of(&t, &owner, shy, "Shy's").await;
+    t.insert(&owner, "CheckIn", check(shy_kr, today, "10", "On Track")).await;
+    assert_eq!(t.progress("Objective", comp_b).await, before, "a private objective takes no part in what it supports");
+    t.k.get(&viewer, "Objective", comp_b, false).await.expect("the supported objective is open");
+    refused(t.k.get(&viewer, "Objective", shy, false).await, "not found", "");
     // Closing the cycle closes and scores what is in it, and nothing in it changes after.
+    assert!(t.k.run_action(&viewer, "OkrCycle", q, "close_cycle", Value::Null).await.is_err(), "a viewer cannot close a cycle");
     let out = t.k.run_action(&owner, "OkrCycle", q, "close_cycle", Value::Null).await.expect("closed");
     assert_eq!(out["objectives_closed"], json!(4), "{out}");
     let scored = t.get("Objective", draft).await;
     assert_eq!((scored["status"].as_str(), dec(&scored["score"])), (Some("Closed"), 50.0));
     refused(t.k.insert(&owner, "Objective", obj(with("Too late", json!({})))).await, "invalid", "is closed");
+
+    // ───────────── objectives-5: a key result measured by its projects ─────────────
+    let manual = |name: &str, percent: &str| json!({"project_name": name, "company": company.to_string(), "proj_percent_complete_method": "Manual", "proj_percent_complete": percent});
+    let (p40, p80) = (uid(&t.insert(&a, "Project", manual("Forty", "40")).await["id"]), uid(&t.insert(&a, "Project", manual("Eighty", "80")).await["id"]));
+    let pobj = uid(&t.insert(&owner, "Objective", objective("Projects move it", None, q_start, q_end)).await["id"]);
+    let by_projects = |objective: Uuid, ps: &[Uuid]| {
+        json!({"objective": objective.to_string(), "title": "By projects", "start_value": "0", "target_value": "100", "measure_by_projects": true,
+               "projects": ps.iter().map(|p| json!({"project": p.to_string()})).collect::<Vec<_>>()})
+    };
+    let pkr = uid(&t.insert(&owner, "KeyResult", by_projects(pobj, &[p40, p80])).await["id"]);
+    let r = t.get("KeyResult", pkr).await;
+    assert_eq!((dec(&r["current_value"]), dec(&r["progress"])), (60.0, 60.0), "the average of 40 and 80");
+    assert_eq!(t.reminders(pkr).await, 0);
+    t.k.update(&a, "Project", p40, obj(json!({"proj_percent_complete": "60"})), None).await.expect("raised");
+    {
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        let system = ferrum_domain::util::elevated(&t.admin);
+        let yesterday = (today - Duration::days(1)).to_string();
+        t.k.set_values_tx(&system, &mut tx, "KeyResult", pkr, obj(json!({"last_check_in": yesterday, "measured_on": yesterday}))).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    ferrum_app_objectives::maintenance(&t.k, t.tenant).await.expect("upkeep");
+    assert_eq!(dec(&t.get("KeyResult", pkr).await["current_value"]), 70.0, "the next day's upkeep: (60 + 80) / 2");
+    t.next_day(pkr, today).await;
+    refused(t.k.insert(&owner, "KeyResult", obj(by_projects(pobj, &[]))).await, "invalid", "list the projects");
+    let mut both = by_projects(pobj, &[p40]);
+    both["measure"] = json!({"entity": "Project", "measures": [{"fn": "count"}]});
+    refused(t.k.insert(&owner, "KeyResult", obj(both)).await, "invalid", "measured one way");
+    let mut theirs = by_projects(pobj, &[p40]);
+    theirs["owner"] = json!("staff@goals.test");
+    refused(t.k.insert(&owner, "KeyResult", obj(theirs)).await, "invalid", "its owner cannot read it");
+
+    // ───────────── objectives-4: the library ─────────────
+    let templates = t.k.list(&t.admin, "ObjectiveTemplate", &ListQuery { limit: Some(100), ..Default::default() }).await.unwrap().rows;
+    assert_eq!(templates.len(), 8, "a new workspace has the library");
+    let happy = uid(&templates.iter().find(|r| r["template_name"] == "Keep customers happy").expect("seeded")["id"]);
+    let dates = json!({"starts_on": q_start.to_string(), "ends_on": q_end.to_string()});
+    refused(t.k.run_action(&owner, "ObjectiveTemplate", happy, "use_template", Value::Null).await, "invalid", "give a date");
+    assert!(t.k.run_action(&viewer, "ObjectiveTemplate", happy, "use_template", dates.clone()).await.is_err(), "a viewer cannot use a template");
+    assert!(t.k.update(&viewer, "ObjectiveTemplate", happy, obj(json!({"about": "mine"})), None).await.is_err(), "nor change one");
+    t.k.get(&viewer, "ObjectiveTemplate", happy, false).await.expect("but reads it");
+    let out = t.k.run_action(&owner, "ObjectiveTemplate", happy, "use_template", dates.clone()).await.expect("used");
+    let draft_of_template = uid(&out["objective"]);
+    assert_eq!(out["key_results"], json!(3));
+    let made = t.get("Objective", draft_of_template).await;
+    assert_eq!(
+        (made["title"].as_str(), made["status"].as_str(), made["owner"].as_str()),
+        (Some("Keep customers happy"), Some("Draft"), Some("ceo@goals.test"))
+    );
+    let kinds: Vec<String> = {
+        let filters = ferrum_kernel::query::parse_filters(&json!({"objective": draft_of_template.to_string()})).unwrap();
+        let mut rows = t.k.list(&t.admin, "KeyResult", &ListQuery { filters, ..Default::default() }).await.unwrap().rows;
+        rows.sort_by_key(|r| r["title"].as_str().unwrap_or_default().to_string());
+        rows.iter().map(|r| r["kind"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    assert_eq!(kinds, ["Keep Below", "Milestone", "Increase"], "the template's kinds: first replies, help centre, satisfaction");
+    // It fits where it is put: under a parent whose period does not hold it, with the objective's own words.
+    let short_parent = uid(&t
+        .insert(&owner, "Objective", {
+            let mut v = objective("Short parent", None, q_start, q_start + Duration::days(10));
+            v["level"] = json!("Company");
+            v
+        })
+        .await["id"]);
+    let before = t.k.list(&t.admin, "Objective", &ListQuery { limit: Some(500), ..Default::default() }).await.unwrap().rows.len();
+    let team_template = uid(&templates.iter().find(|r| r["template_name"] == "Ship what was promised").expect("seeded")["id"]);
+    let unfit =
+        t.k.run_action(
+            &owner,
+            "ObjectiveTemplate",
+            team_template,
+            "use_template",
+            json!({"starts_on": q_start.to_string(), "ends_on": q_end.to_string(), "parent": short_parent.to_string()}),
+        )
+        .await;
+    refused(unfit, "invalid", "falls within");
+    assert_eq!(t.k.list(&t.admin, "Objective", &ListQuery { limit: Some(500), ..Default::default() }).await.unwrap().rows.len(), before, "nothing is left");
+    // One key: a repeat makes nothing.
+    let once =
+        ferrum_kernel::capability::Invocation::new("objectives.objective_template.use_template", json!({"id": happy.to_string(), "params": dates.clone()}))
+            .key("use-1");
+    let first = t.k.invoke(&owner, once.clone()).await.expect("used through the gate");
+    let again = t.k.invoke(&owner, once).await.expect("repeated");
+    assert!(!first.repeated && again.repeated);
+    assert_eq!(first.result["objective"], again.result["objective"]);
+    // An edited seed survives the package being installed again.
+    t.k.update(&a, "ObjectiveTemplate", happy, obj(json!({"about": "Edited here"})), None).await.expect("edited");
+    t.k.install_packages(tenant, &["objectives".into()]).await.expect("installed again");
+    assert_eq!(t.get("ObjectiveTemplate", happy).await["about"], "Edited here");
+    assert_eq!(t.k.list(&t.admin, "ObjectiveTemplate", &ListQuery { limit: Some(100), ..Default::default() }).await.unwrap().rows.len(), 8);
+
+    // ───────────── objectives-3: carry what was not achieved into the next cycle ─────────────
+    let new_cycle = |name: &str, from: Option<NaiveDate>, to: Option<NaiveDate>| json!({"cycle_name": name, "starts_on": from.map(|d| d.to_string()), "ends_on": to.map(|d| d.to_string())});
+    let c1 = uid(&t.insert(&owner, "OkrCycle", new_cycle("Carry from", Some(q_start), Some(q_end))).await["id"]);
+    let c2 = uid(&t.insert(&owner, "OkrCycle", new_cycle("Carry into", Some(today + Duration::days(61)), Some(today + Duration::days(150)))).await["id"]);
+    let year = uid(&t
+        .insert(&owner, "Objective", {
+            let mut v = aligned("Year", "Company", None);
+            v["starts_on"] = json!((today - Duration::days(30)).to_string());
+            v["ends_on"] = json!((today + Duration::days(200)).to_string());
+            v
+        })
+        .await["id"]);
+    let in_c1 = |title: &str, level: &str, parent: Option<Uuid>, extra: Value| {
+        let mut v = aligned(title, level, parent);
+        v["cycle"] = json!(c1.to_string());
+        v.as_object_mut().unwrap().extend(obj(extra));
+        v
+    };
+    let missed = uid(&t.insert(&owner, "Objective", in_c1("Carry me", "Company", None, json!({}))).await["id"]);
+    let kr_inc = kr_of(&t, &owner, missed, "Sixty of a hundred").await;
+    t.k.update(&owner, "KeyResult", kr_inc, obj(json!({"target_value": "100"})), None).await.unwrap();
+    t.insert(&owner, "CheckIn", check(kr_inc, today, "60", "On Track")).await;
+    let kr_done = kr_of(&t, &owner, missed, "Done already").await;
+    t.insert(&owner, "CheckIn", check(kr_done, today, "10", "On Track")).await;
+    t.insert(&owner, "KeyResult", json!({"objective": missed.to_string(), "title": "Not yet", "kind": "Milestone"})).await;
+    t.insert(&owner, "KeyResult", json!({"objective": missed.to_string(), "title": "Hold it", "kind": "Keep Above", "start_value": "0", "target_value": "5"}))
+        .await;
+    let achieved = uid(&t.insert(&owner, "Objective", in_c1("Done", "Company", None, json!({}))).await["id"]);
+    let kr_z = kr_of(&t, &owner, achieved, "All of it").await;
+    t.insert(&owner, "CheckIn", check(kr_z, today, "10", "On Track")).await;
+    let below = uid(&t.insert(&owner, "Objective", in_c1("Below", "Team", Some(missed), json!({"weight": "0"}))).await["id"]);
+    let sideways = uid(&t
+        .insert(
+            &owner,
+            "Objective",
+            in_c1("Sideways", "Team", Some(missed), json!({"weight": "0", "supports": [{"objective": achieved.to_string(), "weight": "0"}]})),
+        )
+        .await["id"]);
+    let under_year = uid(&t.insert(&owner, "Objective", in_c1("Under the year", "Team", Some(year), json!({}))).await["id"]);
+    let secret_one = uid(&t
+        .insert(&owner, "Objective", in_c1("Quiet one", "Person", None, json!({"private": true, "people": [{"person": "insider@goals.test"}]})))
+        .await["id"]);
+    t.k.run_action(&owner, "OkrCycle", c1, "start_cycle", Value::Null).await.expect("started");
+    t.k.run_action(&owner, "OkrCycle", c1, "close_cycle", Value::Null).await.expect("closed");
+    assert_eq!(t.get("Objective", achieved).await["grade"], "Achieved");
+    assert_eq!(t.get("Objective", missed).await["grade"], "Progress Made");
+    // Refused: not closed, into itself, into a closed or a dateless cycle, by a viewer.
+    let c3 = uid(&t.insert(&owner, "OkrCycle", new_cycle("No dates", None, None)).await["id"]);
+    let c_old = uid(&t.insert(&owner, "OkrCycle", new_cycle("Old", Some(q_start), Some(q_end))).await["id"]);
+    t.k.run_action(&owner, "OkrCycle", c_old, "close_cycle", Value::Null).await.expect("closed empty");
+    for (from, into, who) in [(c2, c3, &owner), (c1, c1, &owner), (c1, c_old, &owner), (c1, c3, &owner), (c1, c2, &viewer)] {
+        let r = t.k.run_action(who, "OkrCycle", from, "carry_forward", json!({"into": into.to_string()})).await;
+        assert!(r.is_err(), "refused: {from} into {into}: {r:?}");
+    }
+    // The closed cycle's records, to compare after.
+    let in_cycle = |entity: &'static str, ids: Vec<Uuid>| {
+        let t = &t;
+        async move {
+            let mut out = vec![];
+            for id in ids {
+                out.push(t.get(entity, id).await);
+            }
+            out
+        }
+    };
+    let c1_objectives = [missed, achieved, below, sideways, under_year, secret_one].to_vec();
+    let frozen = in_cycle("Objective", c1_objectives.clone()).await;
+    let frozen_krs = in_cycle("KeyResult", vec![kr_inc, kr_done, kr_z]).await;
+    // Two runs at once, by someone who reads none of the private ones: the cycle's lock makes one of them carry.
+    let other = other_owner.clone();
+    let (r1, r2) = tokio::join!(
+        {
+            let (k, who) = (t.k.clone(), other.clone());
+            async move { k.run_action(&who, "OkrCycle", c1, "carry_forward", json!({"into": c2.to_string()})).await }
+        },
+        {
+            let (k, who) = (t.k.clone(), other.clone());
+            async move { k.run_action(&who, "OkrCycle", c1, "carry_forward", json!({"into": c2.to_string()})).await }
+        },
+    );
+    let (r1, r2) = (r1.expect("first"), r2.expect("second"));
+    let count = |r: &Value, k: &str| r[k].as_i64().unwrap();
+    assert_eq!((count(&r1, "objectives") + count(&r2, "objectives"), count(&r1, "already_carried") + count(&r2, "already_carried")), (5, 5), "{r1} {r2}");
+    assert_eq!(count(&r1, "key_results") + count(&r2, "key_results"), 3, "the unfinished ones: sixty of a hundred, the milestone, the level");
+    let again = t.k.run_action(&owner, "OkrCycle", c1, "carry_forward", json!({"into": c2.to_string()})).await.expect("again");
+    assert_eq!((again["objectives"].as_i64(), again["already_carried"].as_i64()), (Some(0), Some(5)));
+    let one =
+        ferrum_kernel::capability::Invocation::new("objectives.okr_cycle.carry_forward", json!({"id": c1.to_string(), "params": {"into": c2.to_string()}}))
+            .key("cf-1");
+    let g1 = t.k.invoke(&owner, one.clone()).await.expect("through the gate");
+    assert!(!g1.repeated && t.k.invoke(&owner, one).await.expect("repeat").repeated);
+    assert_eq!(in_cycle("Objective", c1_objectives.clone()).await, frozen, "the closed cycle's objectives are as they were");
+    assert_eq!(in_cycle("KeyResult", vec![kr_inc, kr_done, kr_z]).await, frozen_krs, "and its key results");
+    // What was made.
+    let continuation = |of: Uuid| {
+        let filters = ferrum_kernel::query::parse_filters(&json!({"continues": of.to_string()})).unwrap();
+        let k = t.k.clone();
+        let admin = t.admin.clone();
+        async move { k.list(&admin, "Objective", &ListQuery { filters, ..Default::default() }).await.unwrap().rows }
+    };
+    let made = continuation(missed).await;
+    assert_eq!(made.len(), 1);
+    let (made_id, made) = (uid(&made[0]["id"]), made[0].clone());
+    assert_eq!((made["status"].as_str(), made["cycle"].as_str().map(str::to_string), made["parent"].is_null()), (Some("Draft"), Some(c2.to_string()), true));
+    assert_eq!(made["starts_on"].as_str().map(|d| &d[..10]), Some((today + Duration::days(61)).to_string().as_str()));
+    assert!(continuation(achieved).await.is_empty(), "an achieved one is not carried");
+    assert_eq!(continuation(below).await[0]["parent"], json!(made_id.to_string()), "aligned to its parent's continuation");
+    let sideways_c = continuation(sideways).await;
+    let sideways_full = t.get("Objective", uid(&sideways_c[0]["id"])).await;
+    assert!(sideways_full.get("supports").and_then(Value::as_array).is_none_or(|a| a.is_empty()), "what was achieved is not supported again");
+    assert_eq!(continuation(under_year).await[0]["parent"], json!(year.to_string()), "a parent still open that holds the new dates is kept");
+    let filters = ferrum_kernel::query::parse_filters(&json!({"objective": made_id.to_string()})).unwrap();
+    let mut kr_c = t.k.list(&t.admin, "KeyResult", &ListQuery { filters, ..Default::default() }).await.unwrap().rows;
+    kr_c.sort_by_key(|r| r["title"].as_str().unwrap_or_default().to_string());
+    let shape: Vec<(String, f64, f64)> =
+        kr_c.iter().map(|r| (r["title"].as_str().unwrap().to_string(), dec(&r["start_value"]), dec(&r["target_value"]))).collect();
+    assert_eq!(shape, vec![("Hold it".to_string(), 0.0, 5.0), ("Not yet".to_string(), 0.0, 1.0), ("Sixty of a hundred".to_string(), 60.0, 100.0)]);
+    // A private objective stays private: whoever carried it cannot read it; its owner can.
+    let quiet = uid(&continuation(secret_one).await[0]["id"]);
+    refused(t.k.get(&other_owner, "Objective", quiet, false).await, "not found", "");
+    let seen = t.k.get(&owner, "Objective", quiet, false).await.expect("its owner's");
+    assert_eq!((seen["private"].as_bool(), seen["people"][0]["person"].as_str()), (Some(true), Some("insider@goals.test")));
+
+    // ───────────── S14-7: a check-in as an action (from chat, or an agent) ─────────────
+    let chat_obj = uid(&t.insert(&owner, "Objective", objective("Check in by action", None, q_start, q_end)).await["id"]);
+    let chat_kr = kr_of(&t, &owner, chat_obj, "By action").await;
+    let said =
+        t.k.run_action(&owner, "KeyResult", chat_kr, "check_in", json!({"value": "4", "confidence": "At Risk", "note": "from chat"}))
+            .await
+            .expect("checked in");
+    assert!(said["check_in"].is_string(), "{said}");
+    let r = t.get("KeyResult", chat_kr).await;
+    assert_eq!((dec(&r["progress"]), r["confidence"].as_str()), (40.0, Some("At Risk")));
+    assert_eq!(t.check_ins(chat_kr).await[0]["author"], "ceo@goals.test");
+    assert!(
+        t.k.run_action(&viewer, "KeyResult", chat_kr, "check_in", json!({"value": "9", "confidence": "On Track"})).await.is_err(),
+        "a viewer cannot check in"
+    );
+    assert!(
+        t.k.run_action(&other_owner, "KeyResult", hidden_kr, "check_in", json!({"value": "9", "confidence": "On Track"})).await.is_err(),
+        "nor can one with no place on a private objective"
+    );
 }
