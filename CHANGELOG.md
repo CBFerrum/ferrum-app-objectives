@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.0
+
+Connector `objectives-hr` 0.1.0 (package `objectives_hr` 0.1.0, offered where Objectives and HR are both installed). `ui/dist` rebuilt.
+
+- **Add to a Review.** A person puts one of their own objectives (not a draft) into their own appraisal as a goal, through HR's own operation: the goal carries the objective's title and where it stands now (its progress, or its score once closed). Asking again for the same objective updates that goal and never adds a second. An appraisal the person may not read or write, or one that is not theirs, is refused; HR's own refusals (a submitted appraisal, a closed cycle) reach the person in HR's words.
+- What crosses into HR is the objective's title, id and standing; a private objective's title is seen by whoever reads the appraisal, which is the owner's choice by pressing the action. Nothing of HR's is written from Objectives.
+
 ## 0.12.0
 
 Package `objectives` 0.3.3 (new entities and fields only; existing records are untouched). `ui/dist` rebuilt.
