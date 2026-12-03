@@ -796,7 +796,8 @@ async fn scenario() {
     assert!(continuation(achieved).await.is_empty(), "an achieved one is not carried");
     assert_eq!(continuation(below).await[0]["parent"], json!(made_id.to_string()), "aligned to its parent's continuation");
     let sideways_c = continuation(sideways).await;
-    assert!(sideways_c[0]["supports"].as_array().is_none_or(|a| a.is_empty()), "what was achieved is not supported again");
+    let sideways_full = t.get("Objective", uid(&sideways_c[0]["id"])).await;
+    assert!(sideways_full.get("supports").and_then(Value::as_array).is_none_or(|a| a.is_empty()), "what was achieved is not supported again");
     assert_eq!(continuation(under_year).await[0]["parent"], json!(year.to_string()), "a parent still open that holds the new dates is kept");
     let filters = ferrum_kernel::query::parse_filters(&json!({"objective": made_id.to_string()})).unwrap();
     let mut kr_c = t.k.list(&t.admin, "KeyResult", &ListQuery { filters, ..Default::default() }).await.unwrap().rows;
