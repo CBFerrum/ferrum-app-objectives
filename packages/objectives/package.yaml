@@ -1,5 +1,5 @@
 package: objectives
-version: 0.3.3
+version: 0.3.4
 label: Objectives
 description: "Objectives aligned to their parents, key results measured by check-ins, progress rolled up, and the projects and portfolios behind them"
 depends: [core, project_records, projects]
@@ -114,3 +114,17 @@ seed:
 
 personal_data:
   - {entity: Objective, match: people.person, retain: "Objective records"}
+  - {entity: KeyResult, match: chat_remind_to, erase: [chat_remind_to]}
+
+automations:
+  # S14-7: the day the upkeep reminds an owner in the app, the same reminder goes to their own chat account with three
+  # choices; pressing one runs Check In as them, once. No connection, one turned off, or an owner who has not linked an
+  # account: the job records why and nothing else changes.
+  - name: objectives_check_in_by_chat
+    entity: KeyResult
+    event: updated
+    condition: "old.chat_reminded_on != doc.chat_reminded_on && !isEmpty(doc.chat_reminded_on) && !isEmpty(doc.chat_remind_to)"
+    actions:
+      - {type: call, connection: chat_slack, operation: post_to_person, queue: true,
+         inputs: {text: "'Time to check in on ' + doc.title", options: "['On Track', 'At Risk', 'Off Track']"},
+         token: {capability: objectives.key_result.check_in, input: {id: "doc.id"}, params: ["params.confidence"], for: "doc.chat_remind_to", days: 7}}

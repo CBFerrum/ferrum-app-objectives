@@ -30,6 +30,9 @@ ferrum-app-projects = { git = "https://github.com/CBFerrum/ferrum-app-projects",
 ferrum-app-hr = { git = "https://github.com/CBFerrum/ferrum-app-hr", branch = "main" }
 ferrum-app-metrics = { git = "https://github.com/CBFerrum/ferrum-app-metrics", branch = "main" }
 ferrum-apps = { git = "https://github.com/CBFerrum/Ferrum", branch = "main" }
+# The chat connection's stand-in signs its answers as a chat service does (tests/objectives_it.rs).
+hmac = "0.12"
+sha2 = "0.10"
 tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 
 [lints.clippy]
