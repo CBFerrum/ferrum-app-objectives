@@ -1207,8 +1207,7 @@ async fn chat_scenario() {
 
     // 6. Chat off: the reminder in the app, no post, the chat day unchanged.
     late(kr).await;
-    let (before_posts, before_in_app, chat_day) =
-        (posts(), reminders(kr).await, k.get(&admin, "KeyResult", kr, false).await.unwrap()["chat_reminded_on"].clone());
+    let (before_posts, before_in_app) = (posts(), reminders(kr).await);
     set_chat("").await;
     upkeep().await;
     assert_eq!((posts(), reminders(kr).await), (before_posts, before_in_app + 1), "reminded in the app only");
