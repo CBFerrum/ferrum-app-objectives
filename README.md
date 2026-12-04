@@ -38,7 +38,7 @@ Objectives is the goals app for Ferrum: an objective tree for a company, its tea
 
 | | |
 |---|---|
-| **Version** | 0.14.0 (package `objectives` 0.3.4; connector `objectives-metrics` 0.1.0) |
+| **Version** | 0.14.0 (package `objectives` 0.3.4; connectors `objectives-metrics` 0.1.0 and `objectives-hr` 0.1.0) |
 | **Kind** | Its own interface at `/objectives/` (the objective tree and the review page) with Ferrum's records screens for everything else |
 | **What it adds** | 7 entities (Objective, Key Result, Check-in, Cycle, Objectives Settings and two small tables), 2 roles, 1 module, 2 menu pages, 1 notification kind, 1 daily upkeep job; 1 more entity field from the Metrics connector; no reports, no print formats |
 | **Depends on** | Ferrum platform `>=0.4.0, <0.5`; Ferrum Projects `>=0.6` (installing Objectives installs it) |
@@ -155,6 +155,14 @@ Objectives is the goals app for Ferrum: an objective tree for a company, its tea
 - The day a key result's reminder is due (its owner's, else its objective's), the same reminder goes to that person's own Slack account with three buttons: **On Track**, **At Risk**, **Off Track**. A button runs **Check In** as them, with the confidence they pressed and the number where it stood.
 - A button works once and for seven days; from another account, or after the person lost the right to write the key result, it does nothing. Nothing is sent to someone who has not linked an account. Teams is not supported yet.
 
+### 🧑‍💼 In a performance review (with HR)
+
+With Ferrum HR installed, the connector **Objectives and Reviews** adds **Add to a Review** to an objective that is not a draft.
+
+- It puts the objective into **its owner's own appraisal** as a goal: the objective's title as the goal's words, and where it stands now (its progress, or its score on the workspace's scale once it is closed) as the goal's note. Asking again for the same objective updates that goal; it never adds a second.
+- The person acts with their own rights: they must be able to read and write the appraisal, and it must be the appraisal of the objective's owner. An appraisal they may not see is refused in the same words as one that does not exist. HR's own refusals (a submitted appraisal, a closed cycle) reach them in HR's words.
+- **What crosses into HR** is the objective's title, id and standing. Whoever reads the appraisal sees the title, even of a private objective: that is the owner's choice, made by pressing the action. Nothing of HR's is written from Objectives, only through HR's operation, and the goal is HR's record under HR's erasure rules.
+
 ### 🏷️ Measured by a certified metric (with Metrics)
 
 With Ferrum Metrics installed, the connector **Objectives and Metrics** adds a **Certified Metric** field to a key result.
@@ -264,6 +272,7 @@ Objectives reads other apps' records only as the key result's owner. Projects is
 | With | How | Needs |
 |---|---|---|
 | **Ferrum Projects** | An objective names its portfolio; a key result names projects | Projects `>=0.6`, installed with it |
+| **Ferrum HR** | The connector puts an objective into its owner's appraisal as a goal | HR installed; the person may write the appraisal |
 | **Ferrum Metrics** | The connector lets a key result be measured by a certified metric | Metrics installed; the owner must read the metric |
 | **Records of any app** | A key result's query counts records the owner can read | The owner's rights |
 | **Ferrum notifications** | Check-in reminders by kind | Each person's choice of channel |
@@ -290,7 +299,7 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 | Reminders to check in | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡² |
 | Review meeting page | ✅ | 🟡² | 🟡² | 🟡² | 🟡² | 🟡² |
 | Projects and portfolios behind goals | 🟡⁴ | 🟡² | 🟡² | 🟡² | 🟡² | 🟡² |
-| Link goals to performance reviews | ❌ | ✅ | ✅ | 🟡² | 🟡² | ✅ |
+| Link goals to performance reviews | ✅ | ✅ | ✅ | 🟡² | 🟡² | ✅ |
 | Alignment map or heat map | 🟡⁵ | ✅ | 🟡² | ✅ | 🟡² | 🟡² |
 | Several parents or contributing objectives | ❌ | 🟡² | 🟡² | 🟡² | 🟡² | 🟡² |
 | Objective templates and an OKR library | ❌ | ✅ | ✅ | ✅ | ✅ | 🟡² |
@@ -320,7 +329,7 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 ### 🚧 Where the leaders are still ahead
 
 - Chat check-ins from Teams, email check-ins and native mobile apps.
-- Links to performance reviews and one-to-ones.
+- One-to-ones, and scores flowing back from a review.
 - Alignment maps, heat maps by team and cycle, and company dashboards.
 - Templates and an OKR library; AI help for writing objectives.
 - More key result types and rolling unfinished work into the next cycle.
@@ -333,6 +342,7 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 ### ✅ Recently shipped
 
 - [x] **0.14.0** Check in from Slack: the reminder carries On Track, At Risk and Off Track buttons.
+- [x] **0.13.0** Add to a Review: an objective becomes a goal of its owner's appraisal in Ferrum HR, through HR's own operation.
 - [x] **0.12.0** Several parents (an objective supports others), carry forward, a library of templates, key results measured by projects, Check In as an action.
 - [x] **0.11.0** Key results that hold a level (Keep Above, Keep Below, Stay Within); a private objective stays out of its parent's progress; contracts on every action.
 - [x] **0.10.0** Upkeep is one workspace's: needs Ferrum 0.4.0.
@@ -358,7 +368,8 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 
 **Connecting to work and people**
 - [ ] **Progress from linked projects.** Let a key result take its progress from the projects behind it, not only through a query.
-- [ ] **Link goals to reviews and one-to-ones** with Ferrum HR's appraisals.
+- [x] **Link goals to reviews** with Ferrum HR's appraisals (0.13.0).
+- [ ] **One-to-ones.** An objective on a one-to-one's agenda.
 
 ### 🔭 Later
 
@@ -420,8 +431,10 @@ npm test
 ```text
 app.yaml                        the manifest: id, version, requirements, what it adds to Ferrum
 connectors/metrics/app.yaml     the connector with Metrics
+connectors/hr/app.yaml          the connector with HR
 packages/objectives/            entities, roles, the default cycle
 packages/objectives_metrics/    adds the Certified Metric field to Key Result
+packages/objectives_hr/         adds Add to a Review to Objective
 src/okr.rs                      roll-up, scoring, measuring, reminders, cycles, the rules
 ui/src/                         Home (tree), Review (meeting), words in Arabic and Hindi
 tests/                          integration tests against a real PostgreSQL

@@ -88,6 +88,8 @@ async fn scenario() {
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
     packages.extend(ferrum_app_projects::packages().expect("Projects' packages"));
     packages.extend(ferrum_app_metrics::packages().expect("Metrics' packages"));
+    // Metrics' own records run on Studio.
+    packages.extend(ferrum_studio::packages().expect("studio's packages"));
     // Without its connector with HR, which tests/hr_it.rs has.
     packages.extend(ferrum_app_objectives::packages().expect("app packages").into_iter().filter(|p| p.name() != ferrum_app_objectives::HR_CONNECTOR_PACKAGE));
     let catalog = Catalog::from_packages(packages).expect("catalog");
