@@ -13,7 +13,7 @@
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
 ![TypeScript](https://img.shields.io/badge/React-TypeScript-3178c6?style=flat-square&logo=typescript&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-data-336791?style=flat-square&logo=postgresql&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-6%20Rust%20%C2%B7%209%20UI-16a34a?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-10%20Rust%20%C2%B7%2016%20UI-16a34a?style=flat-square)
 
 ### Set objectives, align them, and let the key results measure themselves from the records you already keep.
 
@@ -40,11 +40,11 @@ Objectives is the goals app for Ferrum: an objective tree for a company, its tea
 |---|---|
 | **Version** | 0.14.0 (package `objectives` 0.3.4; connectors `objectives-metrics` 0.1.0 and `objectives-hr` 0.1.0) |
 | **Kind** | Its own interface at `/objectives/` (the objective tree and the review page) with Ferrum's records screens for everything else |
-| **What it adds** | 7 entities (Objective, Key Result, Check-in, Cycle, Objectives Settings and two small tables), 2 roles, 1 module, 2 menu pages, 1 notification kind, 1 daily upkeep job; 1 more entity field from the Metrics connector; no reports, no print formats |
+| **What it adds** | 10 entities (Objective, Key Result, Check-in, Cycle, Objective Template, Objectives Settings and four small tables), 2 roles, 1 module, 2 menu pages, 1 notification kind, 1 daily upkeep job; 1 more entity field from the Metrics connector; no reports, no print formats |
 | **Depends on** | Ferrum platform `>=0.4.0, <0.5`; Ferrum Projects `>=0.6` (installing Objectives installs it) |
-| **Works with** | Projects (portfolios and projects), Metrics (certified metrics, optional connector), Home's create menu and notifications |
+| **Works with** | Projects (portfolios and projects), Metrics (certified metrics, optional connector), HR (appraisals, optional connector), Comms (Slack reminders, optional), Home's create menu and notifications |
 | **Languages** | English, Arabic and Hindi (25 interface words and 100 names in each), right-to-left |
-| **Tests** | 6 Rust tests (against a real PostgreSQL), 9 interface tests |
+| **Tests** | 10 Rust tests (against a real PostgreSQL), 16 interface tests |
 | **Licence** | AGPL-3.0-only |
 
 ## 📸 Screenshots
@@ -112,6 +112,8 @@ Objectives is the goals app for Ferrum: an objective tree for a company, its tea
 - **Rolled-up progress.** Progress is the average of its key results' progress and of the objectives aligned to it, each by weight, kept current up the tree as any of them moves.
 - **Private objectives.** Tick **Private** and only the owner and the people listed on the objective (`people`) read it, its key results and its check-ins. Everyone else with an Objectives role still reads the open ones. A private objective takes no part in the progress of the objective it is aligned to, which everyone reads; its own progress is its key results' and the open objectives under it.
 - **Portfolio.** An objective names the portfolio behind it (from Projects).
+- **Several parents.** An objective can also support other objectives (**Also Supports**, each with a weight). Progress rolls up the whole graph once per change, nearest first; a loop through the parent and the supported objectives is refused.
+- **Library of templates.** Eight ready objective templates (for example Grow revenue, Keep customers happy) and **Use It**: a draft objective of your own, with the template's key results, made with your own rights. A workspace adds its own templates.
 - **Discussion and history.** Like every Ferrum record, an objective has a discussion, an activity trail, attachments, tags and followers.
 
 ### 🗓️ Cycles
@@ -120,16 +122,19 @@ Objectives is the goals app for Ferrum: an objective tree for a company, its tea
 - **Closing a cycle** closes every objective in it, each scored as Close It scores one, after a confirmation. Nothing in a closed cycle changes and nothing is added to it.
 - **A default cycle.** Every new workspace starts with a cycle called Default, active. An objective that names no cycle falls in the default one.
 - **List filters** by cycle, level, owner and status on the objective list.
+- **Carry Unfinished Forward.** On a closed cycle, each objective that was not Achieved continues once as a draft in the cycle you name, with its owner, people, alignment and unfinished key results, each starting where it stood. The closed cycle is never written.
 
 ### 📏 Key results
 
-- **Three kinds.** **Increase** goes from its start up to its target, **Decrease** from its start down to its target, **Milestone** is done or not (1 when done). An increase must aim above where it starts and a decrease below.
+- **Six kinds.** Besides the three below, **Keep Above**, **Keep Below** and **Stay Within** hold a level: 100% while the latest check-in holds it, 0% while it does not (for Stay Within, start is the lowest value allowed and target the highest). **Increase** goes from its start up to its target, **Decrease** from its start down to its target, **Milestone** is done or not (1 when done). An increase must aim above where it starts and a decrease below.
 - **Progress** is how far along that way the key result is, from 0 to 100, to a tenth.
 - **Value and confidence** are the latest check-in's by day. Confidence is **On Track**, **At Risk** or **Off Track**.
 - **Weight** counts the key result towards its objective's progress, against the others there.
 - **Owner.** Who checks in on it and is reminded: its objective's owner, unless someone is named.
 - **Unit** is free text (customers, %, days).
 - **The work that moves it.** A key result lists the projects behind it.
+- **Measured by its projects.** A key result can take its progress from the average completion of the projects it lists, read with its owner's rights.
+- **Check In as an action.** Check In is a declared action on a key result, so chat and agents can check in with the caller's own rights.
 - **Closed objectives take no more key results.**
 
 ### ✅ Check-ins
@@ -251,11 +256,12 @@ Objectives reads other apps' records only as the key result's owner. Projects is
 | Entity | What it is | Key fields or states |
 |---|---|---|
 | **Objective** | What is to be achieved in a period | title, owner, parent, cycle, level, private, people, portfolio, dates, weight, progress, status (Draft, Active, Closed), score, grade |
-| **Key Result** | How an objective is measured | kind (Increase, Decrease, Milestone), start, target, current, unit, weight, progress, confidence, owner, measure, check-in every, projects |
+| **Key Result** | How an objective is measured | kind (Increase, Decrease, Milestone, Keep Above, Keep Below, Stay Within), start, target, current, unit, weight, progress, confidence, owner, measure, check-in every, projects |
 | **Check-in** | Where a key result stands on a day | key result, date, value, confidence, note, author, measured |
 | **Cycle** | A planned period | name, dates, status (Planning, Active, Closed), default |
 | **Objectives Settings** | How a closed score is told | scale, progress made from, achieved from |
-| Objective Person, Key Result Project | Small tables | person; project |
+| **Objective Template** | An objective with its usual key results, to start from | name, level, key results; Use It makes a draft |
+| Objective Person, Objective Support, Key Result Project, Template Result | Small tables | person; supported objective and weight; project; template key result |
 
 | Role | What it can do |
 |---|---|
@@ -275,6 +281,7 @@ Objectives reads other apps' records only as the key result's owner. Projects is
 | **Ferrum HR** | The connector puts an objective into its owner's appraisal as a goal | HR installed; the person may write the appraisal |
 | **Ferrum Metrics** | The connector lets a key result be measured by a certified metric | Metrics installed; the owner must read the metric |
 | **Records of any app** | A key result's query counts records the owner can read | The owner's rights |
+| **Comms (Slack connection)** | The reminder also goes to the owner's own Slack account with check-in buttons, when the setting is on | Comms' `chat_slack` connection and each person's linked Slack account; not yet run against a live Slack workspace |
 | **Ferrum notifications** | Check-in reminders by kind | Each person's choice of channel |
 | **Ferrum assistant and MCP** | Questions and agent access to the records | Permissions of the person |
 
@@ -302,7 +309,7 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 | Link goals to performance reviews | ✅ | ✅ | ✅ | 🟡² | 🟡² | ✅ |
 | Alignment map or heat map | 🟡⁵ | ✅ | 🟡² | ✅ | 🟡² | 🟡² |
 | Several parents or contributing objectives | ❌ | 🟡² | 🟡² | 🟡² | 🟡² | 🟡² |
-| Objective templates and an OKR library | ❌ | ✅ | ✅ | ✅ | ✅ | 🟡² |
+| Objective templates and an OKR library | 🟡⁹ | ✅ | ✅ | ✅ | ✅ | 🟡² |
 | Check in from Slack or Teams | 🟡⁸ | ✅ | ✅ | ✅ | ✅ | 🟡² |
 | Check in by email | ❌ | 🟡² | 🟡² | 🟡² | ✅ | 🟡² |
 | Native mobile apps | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -315,7 +322,7 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 | No per-seat price | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | One data set with projects, finance and HR | ✅⁶ | ➖ | ➖ | ➖ | ➖ | 🟡⁷ |
 
-<sub>¹ Workday's goals sit inside its performance and talent suite and are not organised as OKRs by default. ² Present in some form, or not confirmed; check the product. ³ Through integrations and connectors, not from the company's own records. ⁴ Key results list their projects and objectives their portfolio, as links; progress is not drawn from project progress unless a key result's query measures it. ⁵ A tree of active objectives with progress, and a review page ordered by risk; no map. ⁶ With the Ferrum apps installed. ⁷ Within Workday's own suite. ⁸ Slack only, with Comms' Slack connection; Teams not yet.</sub>
+<sub>¹ Workday's goals sit inside its performance and talent suite and are not organised as OKRs by default. ² Present in some form, or not confirmed; check the product. ³ Through integrations and connectors, not from the company's own records. ⁴ Key results list their projects and objectives their portfolio, as links; progress is not drawn from project progress unless a key result's query measures it. ⁵ A tree of active objectives with progress, and a review page ordered by risk; no map. ⁶ With the Ferrum apps installed. ⁷ Within Workday's own suite. ⁸ Slack only, with Comms' Slack connection; Teams not yet. ⁹ Eight templates ship; there is no wider library yet.</sub>
 
 ### 🏆 Where Objectives stands out
 
@@ -331,7 +338,7 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 - Chat check-ins from Teams, email check-ins and native mobile apps.
 - One-to-ones, and scores flowing back from a review.
 - Alignment maps, heat maps by team and cycle, and company dashboards.
-- Templates and an OKR library; AI help for writing objectives.
+- A larger template library (Ferrum ships eight, a workspace adds its own).
 - More key result types and rolling unfinished work into the next cycle.
 
 > [!NOTE]
@@ -367,15 +374,12 @@ Objectives is compared with the OKR and goals products Lattice (Goals), Betterwo
 - [ ] **Roll unfinished objectives into the next cycle** when one closes.
 
 **Connecting to work and people**
-- [ ] **Progress from linked projects.** Let a key result take its progress from the projects behind it, not only through a query.
 - [x] **Link goals to reviews** with Ferrum HR's appraisals (0.13.0).
 - [ ] **One-to-ones.** An objective on a one-to-one's agenda.
 
 ### 🔭 Later
 
-- [ ] **Several parents or contributing objectives**, for shared goals.
-- [ ] **More key result types:** stay within a range, a percent, a currency, binary with sub-milestones.
-- [ ] **Objective templates and an OKR library**, with a workspace's own.
+- [ ] **More key result types:** a percent, a currency, binary with sub-milestones (levels to keep above, below or within a range are built, 0.11.0).
 - [ ] **Own words for each score band**, instead of the four scales (Missed, Progress Made, Achieved).
 - [ ] **Confidence on the objective**, rolled up from its key results.
 - [ ] **Dashboards**: scores by team and cycle, check-in discipline, objectives without key results.
